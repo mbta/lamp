@@ -65,7 +65,7 @@ def ingest_gtfs_archive(metadata_queue: Queue[Optional[str]]) -> None:
 
 def ingest_s3_files(metadata_queue: Queue[Optional[str]], bucket_filter: str = LAMP) -> None:
     """
-    get all of the filepaths currently in the incoming bucket, sort them into
+    Get all of the filepaths currently in the incoming bucket, sort them into
     batches of similar gtfs-rt files, convert each batch into tables, write the
     tables to parquet files in the springboard bucket, add the parquet
     filepaths to the metadata table as unprocessed, and move gtfs files to the
@@ -95,19 +95,15 @@ def ingest_s3_files(metadata_queue: Queue[Optional[str]], bucket_filter: str = L
                 config_type = ConfigType.from_filename(file_group[0])
                 # key is not in converters yet - create a new converter for this config type
                 if config_type not in converters:
-                    # partitioned converter for the large gtfs-rt file types. rest are handled by the normal
-                    # non-partitioned converter.
-                    if "TRIP_UPDATES" in str(config_type) or "VEHICLE_POSITIONS" in str(config_type):
+                    if config_type in (ConfigType.RT_ALERTS, ConfigType.VEHICLE_COUNT, ConfigType.SCHEDULE):
+                        converters[config_type] = GtfsConverter(config_type, metadata_queue)
+                    else:  # all TripUpdates, VehiclePositions
                         converters[config_type] = GtfsRtFullPartitionConverter(
                             config_type,
                             metadata_queue,
                             remote_output_location=S3Location(S3_SPRINGBOARD, os.path.join(LAMP, str(config_type))),
                             move_source_on_completion=True,
                         )
-                    else:
-                        converters[config_type] = GtfsConverter(config_type, metadata_queue)
-
-                # converter was already created, add the files to it
                 converters[config_type].add_files(file_group)
             except IgnoreIngestion:
                 continue
@@ -148,7 +144,7 @@ def ingest_s3_files(metadata_queue: Queue[Optional[str]], bucket_filter: str = L
 
 def ingest_gtfs(metadata_queue: Queue[Optional[str]], bucket_filter: str = LAMP) -> None:
     """
-    ingest all gtfs file types
+    Ingest all gtfs file types
 
     static schedule files should be ingested first
     """
