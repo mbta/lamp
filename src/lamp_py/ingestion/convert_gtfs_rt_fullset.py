@@ -3,7 +3,7 @@
 from concurrent.futures import Future, ThreadPoolExecutor
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from queue import Queue
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -37,6 +37,7 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
         max_workers: int = 8,
         time_chunk_minutes: int = 15,
         move_source_on_completion: bool = False,
+        unique_config: tuple[bool, int] = (True, 3),
     ) -> None:
         """
         Initialize GTFS-RT fullset converter with time-chunked partitioning.
@@ -49,6 +50,7 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
             polars_filter: Polars expression to filter data at conversion time; defaults to no filtering.
             max_workers: Number of worker threads for parallel processing.
             time_chunk_minutes: Minutes for time-based partitioning (e.g., 15 min intervals).
+            unique_config: Tuple indicating whether uniqueness is enforced and the lookback chunk count.
             move_source_on_completion: If True, move source files to archive after completion.
         """
         GtfsRtConverter.__init__(self, config_type, metadata_queue, max_workers=max_workers)
@@ -64,6 +66,7 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
         self.filter = polars_filter
         self.move_source_on_completion = move_source_on_completion
         self.time_chunk_minutes = time_chunk_minutes
+        self.unique_config = unique_config
 
     def convert(self) -> None:
         """
@@ -239,24 +242,20 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
             ("trip_update.vehicle.id", "ascending"),
         ]
 
-    def _interval_key(self, ts: datetime) -> datetime:
+    def interval_keys(self, anchor: datetime, lookback_count: int) -> List[datetime]:
         """
-        Truncate a UTC datetime to its wall-clock-aligned interval start.
+        Return the anchor interval key followed by lookback_count prior interval keys.
 
-        For time_chunk_minutes=15:
-            01:07 -> 01:00,  01:15 -> 01:15,  01:29 -> 01:15,  23:59 -> 23:45
-
-        Returns a naive datetime (no timezone) matching the existing data_parts key convention.
+        The first element (index 0) is the anchor's own binned interval.
+        Subsequent elements step backwards by self.time_chunk_minutes each.
         """
-        total_minutes = ts.hour * 60 + ts.minute
-        aligned_minutes = (total_minutes // self.time_chunk_minutes) * self.time_chunk_minutes
-        return datetime(
-            year=ts.year,
-            month=ts.month,
-            day=ts.day,
-            hour=aligned_minutes // 60,
-            minute=aligned_minutes % 60,
-        )
+        return [
+            assign_datetime_to_binned_interval(
+                anchor - timedelta(minutes=self.time_chunk_minutes * i),
+                self.time_chunk_minutes,
+            )
+            for i in range(lookback_count + 1)
+        ]
 
     def yield_check_periodic(
         self,
@@ -294,6 +293,31 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
                 process_logger.add_metadata(file_count=0, number_of_rows=0, print_log=False)
                 process_logger.log_start()
 
-                yield (table, iter_ts)
+                if self.unique_config[0]:
+                    keys = self.interval_keys(iter_ts, self.unique_config[1])
+                    lookback_tables = [
+                        self.data_parts[k].table
+                        for k in keys
+                        if k in self.data_parts and self.data_parts[k].table is not None
+                    ]
 
-                del self.data_parts[iter_ts]
+                    if lookback_tables:
+                        combined = pl.from_arrow(pyarrow.concat_tables(lookback_tables))
+                        dedup_cols = [c for c in combined.columns if c != "feed_timestamp"]
+                        combined = combined.unique(subset=dedup_cols, keep="first")
+                        table = (
+                            combined.filter(pl.col("feed_timestamp") >= int(iter_ts.timestamp()))
+                            .to_arrow()
+                            .cast(table.schema)
+                        )
+
+                    # evict chunks that have fallen out of the lookback window
+                    oldest_keep = keys[-1]
+                    for old_key in [k for k in self.data_parts if k < oldest_keep]:
+                        del self.data_parts[old_key]
+
+                yield (table, iter_ts, flush)
+
+                # only delete the yielded chunk immediately when uniqueing is off
+                if not self.unique_config[0]:
+                    del self.data_parts[iter_ts]
