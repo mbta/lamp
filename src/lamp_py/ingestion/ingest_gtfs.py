@@ -95,9 +95,9 @@ def ingest_s3_files(metadata_queue: Queue[Optional[str]], bucket_filter: str = D
                 config_type = ConfigType.from_filename(file_group[0])
                 # key is not in converters yet - create a new converter for this config type
                 if config_type not in converters:
-                    if config_type in (ConfigType.RT_ALERTS, ConfigType.VEHICLE_COUNT, ConfigType.SCHEDULE):
-                        converters[config_type] = GtfsConverter(config_type, metadata_queue)
-                    else:  # all TripUpdates, VehiclePositions
+                    # partitioned converter for the large gtfs-rt file types. rest are handled by the normal
+                    # non-partitioned converter.
+                    if "BUS_TRIP_UPDATES" in str(config_type) or "BUS_VEHICLE_POSITIONS" in str(config_type):
                         converters[config_type] = GtfsRtFullPartitionConverter(
                             config_type,
                             metadata_queue,
