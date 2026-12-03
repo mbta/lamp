@@ -10,7 +10,7 @@ from typing import Any, Iterator
 from botocore.exceptions import ClientError
 import pytest
 
-from lamp_py.event_ingestion.config import Column, Config, Expansion, SourceConfig, TableConfig
+from lamp_py.event_ingestion.config import Config, SourceConfig, TableConfig
 
 
 class Body(BytesIO):
@@ -108,6 +108,8 @@ def setup(tmp_path: Path) -> Setup:
         "properties": {
             "id": {"type": "string"},
             "type": {"type": "string"},
+            "source": {"type": "string"},
+            "specversion": {"const": "1.0"},
             "time": {"type": "string", "format": "date-time"},
             "data": {
                 "type": "object",
@@ -139,22 +141,12 @@ def setup(tmp_path: Path) -> Setup:
     table = TableConfig(
         schema="event.json",
         destination=str(tmp_path / "delta"),
-        columns={
-            "event_id": Column("/id"),
-            "event_time": Column("/time"),
-            "trip_id": Column("/id", context="trip"),
-            "stop_id": Column("/id", context="stop"),
-            "delay": Column("/delay", context="stop"),
-        },
-        expand=[Expansion("/data/trips", "trip"), Expansion("/stops", "stop", context="trip")],
         partition="hour",
     )
     source = SourceConfig(
         name="test",
         bucket="incoming",
         prefix="events/",
-        key_pattern=r"sequence=(?P<cursor>\d+)/[^/]+\.ndjson(?:\.gz)?",
-        cursor_type="integer",
         types=["test.event"],
     )
     config = Config(

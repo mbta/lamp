@@ -1,11 +1,14 @@
-"""Compile schema-backed projections without inferring types from event values."""
+"""Derive complete Delta rows from repository schemas, never from observed events."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 import hashlib
+import itertools
 import json
+import logging
 from pathlib import Path
-from typing import Any, Iterator
+import re
+from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
 import pyarrow as pa
@@ -14,98 +17,211 @@ from referencing.jsonschema import DRAFT202012
 
 from lamp_py.event_ingestion.config import TableConfig, pointer_parts, timestamp
 
+KINDS = {"null", "boolean", "integer", "number", "string", "array", "object"}
+Fragment = tuple[dict[str, Any], Any]
+
+
+def literal_kind(value: Any) -> str:
+    """Derive a type from an explicit schema constant, not an event value."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "integer" if value.is_integer() else "number"
+    if isinstance(value, str):
+        return "string"
+    return "object" if isinstance(value, dict) else "array"
+
+
+def declared_kinds(schema: dict[str, Any]) -> set[str]:
+    """Return types allowed by explicit type/const/enum constraints."""
+    declared = schema.get("type", list(KINDS))
+    kinds = set([declared] if isinstance(declared, str) else declared)
+    if "number" in kinds:
+        kinds.add("integer")
+    if "const" in schema:
+        kinds &= {literal_kind(schema["const"])}
+    if "enum" in schema:
+        kinds &= {literal_kind(value) for value in schema["enum"]}
+    return kinds
+
+
+def variants(schema: Any, resolver: Any, event_type: str | None = None, depth: int = 0) -> list[list[Fragment]]:
+    """Expand schema intersections/unions, keeping reference scopes and event discriminators."""
+    if depth > 32:
+        raise ValueError("Recursive schemas are not supported")
+    if schema is False:
+        return []
+    if schema is True:
+        schema = {}
+    discriminator = schema.get("properties", {}).get("type", {})
+    if event_type is not None and isinstance(discriminator, dict):
+        if "const" in discriminator and discriminator["const"] != event_type:
+            return []
+        if "enum" in discriminator and event_type not in discriminator["enum"]:
+            return []
+    result: list[list[Fragment]] = [[(schema, resolver)]]
+    components = list(schema.get("allOf", []))
+    if "$ref" in schema:
+        resolved = resolver.lookup(schema["$ref"])
+        result = variants(resolved.contents, resolved.resolver, event_type, depth + 1)
+        result = [parts + [(schema, resolver)] for parts in result]
+    for component in components:
+        result = combine(result, variants(component, resolver, event_type, depth + 1))
+    for keyword in ("oneOf", "anyOf"):
+        if keyword in schema:
+            choices = [
+                parts for option in schema[keyword] for parts in variants(option, resolver, event_type, depth + 1)
+            ]
+            result = combine(result, choices)
+    return result
+
+
+def combine(left: list[list[Fragment]], right: list[list[Fragment]]) -> list[list[Fragment]]:
+    """Bound schema expansion rather than allowing combinatorial resource exhaustion."""
+    if len(left) * len(right) > 128:
+        raise ValueError("Schema has too many combined union branches")
+    return [a + b for a, b in itertools.product(left, right)]
+
 
 @dataclass
-class SchemaNode:
-    """Schema fragments with their reference scopes preserved across allOf."""
+class ValueSchema:
+    """A statically compiled value, including recursive strict-field checks."""
 
-    fragments: list[tuple[dict[str, Any], Any]]
+    dtype: pa.DataType
+    fields: dict[str, "ValueSchema"] = field(default_factory=dict)
+    item: "ValueSchema | None" = None
+    json_encoded: bool = False
 
-    def pieces(self, depth: int = 0) -> Iterator[tuple[dict[str, Any], Any]]:
-        """Resolve references and intersections; refuse ambiguous unions."""
-        if depth > 32:
-            raise ValueError("Recursive schema requires an explicit output_type")
-        for schema, resolver in self.fragments:
-            if not isinstance(schema, dict):
-                raise ValueError("Unspecified schema requires an explicit output_type")
-            if ("anyOf" in schema or "oneOf" in schema) and schema.get("type") not in (
-                "string",
-                "boolean",
-                "integer",
-                "number",
-            ):
-                raise ValueError("Union schema requires an explicit output_type")
-            if "$ref" in schema:
-                resolved = resolver.lookup(schema["$ref"])
-                yield from SchemaNode([(resolved.contents, resolved.resolver)]).pieces(depth + 1)
-            for component in schema.get("allOf", []):
-                yield from SchemaNode([(component, resolver)]).pieces(depth + 1)
-            yield schema, resolver
+    def convert(self, value: Any, path: str = "") -> Any:
+        """Reject undeclared properties before converting or JSON-encoding a value."""
+        if value is None:
+            return None
+        converted: Any
+        if isinstance(value, dict):
+            extra = value.keys() - self.fields.keys()
+            if extra:
+                raise ValueError(f"Undeclared fields at {path or '/'}: {', '.join(sorted(extra))}")
+            converted = {name: node.convert(value.get(name), f"{path}/{name}") for name, node in self.fields.items()}
+        elif isinstance(value, list):
+            if self.item is None:
+                raise ValueError(f"Array lacks an item schema at {path}")
+            converted = [self.item.convert(item, f"{path}/{index}") for index, item in enumerate(value)]
+        else:
+            converted = value
+        if self.json_encoded:
+            return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False)
+        if pa.types.is_struct(self.dtype) or pa.types.is_list(self.dtype):
+            return converted
+        if pa.types.is_timestamp(self.dtype):
+            return timestamp(value)
+        if pa.types.is_date(self.dtype):
+            return date.fromisoformat(value)
+        if pa.types.is_integer(self.dtype) and isinstance(value, float) and value.is_integer():
+            value = int(value)
+        return pa.scalar(value, type=self.dtype).as_py()
 
-    def at(self, path: str) -> "SchemaNode":
-        """Follow object properties, not runtime array indices."""
-        node = self
-        for part in pointer_parts(path):
-            fragments = [
-                (schema["properties"][part], resolver)
-                for schema, resolver in node.pieces()
-                if part in schema.get("properties", {})
-            ]
-            if not fragments:
-                raise ValueError(f"Undeclared schema path {path}; configure an explicit output_type")
-            node = SchemaNode(fragments)
-        return node
 
-    def items(self) -> "SchemaNode":
-        """Return the schema of homogeneous array elements."""
-        fragments = [(schema["items"], resolver) for schema, resolver in self.pieces() if "items" in schema]
-        if not fragments:
-            raise ValueError("Expansion/list column needs an explicit items schema")
-        return SchemaNode(fragments)
-
-    def arrow_type(self, depth: int = 0) -> pa.DataType:
-        """Translate explicitly declared JSON Schema types to Delta-compatible Arrow types."""
-        if depth > 32:
-            raise ValueError("Recursive schema requires an explicit output_type")
-        pieces = list(self.pieces())
-        types: set[str] = set()
-        for schema, _ in pieces:
-            declared = schema.get("type", [])
-            types.update([declared] if isinstance(declared, str) else declared)
-        types.discard("null")
-        if len(types) != 1:
-            raise ValueError("Missing or ambiguous schema type; configure an explicit output_type")
-        kind = types.pop()
-        primitives = {"boolean": pa.bool_(), "integer": pa.int64(), "number": pa.float64()}
-        if kind in primitives:
-            return primitives[kind]
-        if kind == "string":
-            formats = {schema["format"] for schema, _ in pieces if "format" in schema}
-            if formats == {"date-time"}:
-                return pa.timestamp("us", tz="UTC")
-            if formats == {"date"}:
-                return pa.date32()
-            return pa.string()
-        if kind == "array":
-            return pa.list_(self.items().arrow_type(depth + 1))
+def compile_value(branches: list[list[Fragment]], depth: int = 0) -> ValueSchema:
+    """Compile all schema-defined alternatives into one stable Arrow representation."""
+    if depth > 32:
+        raise ValueError("Recursive schemas are not supported")
+    viable = compatible_branches(branches)
+    fields = compile_fields(viable, depth)
+    item = compile_items(viable, depth)
+    kinds = set().union(*(kinds for _, kinds in viable)) - {"null"}
+    if "number" in kinds:
+        kinds.discard("integer")
+    encoded = len(kinds) != 1 or ("object" in kinds and not fields)
+    dtype = pa.string()
+    if not encoded:
+        kind = next(iter(kinds))
         if kind == "object":
-            names = sorted({name for schema, _ in pieces for name in schema.get("properties", {})})
-            if not names:
-                raise ValueError("Object without declared properties requires an explicit output_type")
-            return pa.struct(
-                [
-                    pa.field(
-                        name,
-                        self.at("/" + name.replace("~", "~0").replace("/", "~1")).arrow_type(depth + 1),
-                    )
-                    for name in names
-                ]
-            )
-        raise ValueError(f"Unsupported schema type: {kind}")
+            dtype = pa.struct([pa.field(name, node.dtype) for name, node in fields.items()])
+        elif kind == "array":
+            if item is None:
+                raise ValueError("Array schema must explicitly declare items")
+            dtype = pa.list_(item.dtype)
+        else:
+            dtype = primitive_type(kind, viable)
+    return ValueSchema(dtype, fields, item, encoded)
+
+
+def compatible_branches(branches: list[list[Fragment]]) -> list[tuple[list[Fragment], set[str]]]:
+    """Discard impossible type intersections, such as a base scalar alternative narrowed to an object."""
+    viable = []
+    for parts in branches:
+        kinds = set(KINDS)
+        for schema, _ in parts:
+            if any(key in schema for key in ("if", "then", "else", "patternProperties", "prefixItems")):
+                raise ValueError("Conditional, patterned, and tuple schemas are not supported")
+            kinds &= declared_kinds(schema)
+        if kinds:
+            if not any(any(key in schema for key in ("type", "const", "enum")) for schema, _ in parts):
+                raise ValueError("Schema must explicitly declare every field's type")
+            viable.append((parts, kinds))
+    if not viable:
+        raise ValueError("Schema has no compatible type for this event")
+    return viable
+
+
+def compile_fields(viable: list[tuple[list[Fragment], set[str]]], depth: int) -> dict[str, ValueSchema]:
+    """Collect declared object properties across alternatives while retaining each property's constraints."""
+    fields: dict[str, ValueSchema] = {}
+    object_parts = [parts for parts, kinds in viable if "object" in kinds]
+    names = sorted({name for parts in object_parts for schema, _ in parts for name in schema.get("properties", {})})
+    if len({name.lower() for name in names}) != len(names) or any(re.search(r"[ ,;{}()\n\t=]", name) for name in names):
+        raise ValueError("Schema field names are not compatible with Delta")
+    for name in names:
+        alternatives = []
+        for parts in object_parts:
+            constraints = [
+                variants(schema["properties"][name], resolver)
+                for schema, resolver in parts
+                if name in schema.get("properties", {})
+            ]
+            if constraints:
+                merged: list[list[Fragment]] = [[]]
+                for constraint in constraints:
+                    merged = combine(merged, constraint)
+                alternatives.extend(merged)
+        fields[name] = compile_value(alternatives, depth + 1)
+    return fields
+
+
+def compile_items(viable: list[tuple[list[Fragment], set[str]]], depth: int) -> ValueSchema | None:
+    """Intersect item constraints within each array alternative."""
+    alternatives = []
+    for parts, kinds in viable:
+        if "array" not in kinds:
+            continue
+        merged: list[list[Fragment]] = [[]]
+        for schema, resolver in parts:
+            if "items" in schema:
+                merged = combine(merged, variants(schema["items"], resolver))
+        if merged == [[]]:
+            raise ValueError("Array schema must explicitly declare items")
+        alternatives.extend(merged)
+    return compile_value(alternatives, depth + 1) if alternatives else None
+
+
+def primitive_type(kind: str, viable: list[tuple[list[Fragment], set[str]]]) -> pa.DataType:
+    """Map primitive schema types and consistently declared temporal formats to Arrow."""
+    formats = [
+        {schema["format"] for schema, _ in parts if "format" in schema} for parts, kinds in viable if "string" in kinds
+    ]
+    if kind == "string" and all(value == {"date-time"} for value in formats):
+        return pa.timestamp("us", tz="UTC")
+    if kind == "string" and all(value == {"date"} for value in formats):
+        return pa.date32()
+    return {"boolean": pa.bool_(), "integer": pa.int64(), "number": pa.float64(), "string": pa.string()}[kind]
 
 
 class SchemaBundle:
-    """Resolve a pinned, local schema bundle without fetching event-provided URLs."""
+    """Resolve the repository's pinned schema files without fetching event-provided URLs."""
 
     def __init__(self, directory: Path) -> None:
         self.directory = directory.resolve()
@@ -116,6 +232,8 @@ class SchemaBundle:
             contents = path.read_bytes()
             document = json.loads(contents)
             Draft202012Validator.check_schema(document)
+            if document.get("$id", "").startswith("https://github.com/mbta/schemas/"):
+                normalize_mbta_root_refs(document)
             resource = Resource.from_contents(document, default_specification=DRAFT202012)
             registry = registry.with_resource(path.as_uri(), resource)
             if "$id" in document:
@@ -126,152 +244,80 @@ class SchemaBundle:
         self.registry = registry
         self.digest = digest.hexdigest()
 
-    def root(self, filename: str) -> tuple[SchemaNode, Draft202012Validator]:
-        """Compile validation and reference resolution for a configured schema."""
+    def root(self, filename: str, event_type: str) -> tuple[ValueSchema, Draft202012Validator]:
+        """Compile the complete event schema, specializing umbrella schemas by event type."""
         path = (self.directory / filename).resolve()
         if not path.is_relative_to(self.directory):
             raise ValueError("Schema files must be inside schema_dir")
         document = self.documents[path]
         resolver = self.registry.resolver(document.get("$id", path.as_uri()))
-        return SchemaNode([(document, resolver)]), Draft202012Validator(
+        return compile_value(variants(document, resolver, event_type)), Draft202012Validator(
             document, registry=self.registry, format_checker=FormatChecker()
         )
 
 
-def override_type(definition: Any) -> pa.DataType:
-    """Parse an explicit scalar, list, or struct output type."""
-    primitives = {
-        "string": pa.string(),
-        "bool": pa.bool_(),
-        "int16": pa.int16(),
-        "int32": pa.int32(),
-        "int64": pa.int64(),
-        "float32": pa.float32(),
-        "float64": pa.float64(),
-        "date": pa.date32(),
-        "timestamp": pa.timestamp("us", tz="UTC"),
-    }
-    if isinstance(definition, str) and definition in primitives:
-        return primitives[definition]
-    if isinstance(definition, dict) and set(definition) == {"list"}:
-        return pa.list_(override_type(definition["list"]))
-    if isinstance(definition, dict) and set(definition) == {"struct"} and definition["struct"]:
-        return pa.struct([pa.field(name, override_type(value)) for name, value in definition["struct"].items()])
-    raise ValueError(f"Unsupported output_type: {definition}")
-
-
-def select(value: Any, path: str) -> Any:
-    """Select an object path, returning null for missing optional values."""
-    for part in pointer_parts(path):
-        if value is None:
-            return None
-        if not isinstance(value, dict):
-            raise ValueError(f"Path {path} traverses a non-object; use an explicit expansion for arrays")
-        value = value.get(part)
-    return value
-
-
-def convert(value: Any, dtype: pa.DataType) -> Any:
-    """Convert only according to the declared output type, never observed-value inference."""
-    if value is None:
-        return None
-    if pa.types.is_timestamp(dtype):
-        return timestamp(value)
-    if pa.types.is_date(dtype):
-        return date.fromisoformat(value)
-    if pa.types.is_struct(dtype):
-        if not isinstance(value, dict):
-            raise ValueError("Struct output requires an object")
-        return {field.name: convert(value.get(field.name), field.type) for field in dtype}
-    if pa.types.is_list(dtype):
-        if not isinstance(value, list):
-            raise ValueError("List output requires an array")
-        return [convert(item, dtype.value_type) for item in value]
-    # Arrow enforces ranges and rejects incompatible values rather than stringifying
-    # objects, truncating floats, or guessing a type from the batch.
-    if pa.types.is_integer(dtype):
-        if isinstance(value, float) and value.is_integer():
-            value = int(value)
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("Integer output requires an integer")
-    return pa.scalar(value, type=dtype).as_py()
+def normalize_mbta_root_refs(schema: Any) -> None:
+    """Accept MBTA's legacy '#/' root references without modifying the upstream files."""
+    if not isinstance(schema, dict):
+        return
+    reference = schema.get("$ref")
+    if isinstance(reference, str) and reference.endswith("#/"):
+        logging.warning("Normalizing MBTA schema root reference %s to %s", reference, reference[:-1])
+        schema["$ref"] = reference[:-1]
+    for keyword in ("properties", "$defs", "definitions", "patternProperties", "dependentSchemas"):
+        for child in schema.get(keyword, {}).values():
+            normalize_mbta_root_refs(child)
+    for keyword in ("allOf", "anyOf", "oneOf", "prefixItems"):
+        for child in schema.get(keyword, []):
+            normalize_mbta_root_refs(child)
+    for keyword in ("items", "additionalProperties", "not", "if", "then", "else", "contains"):
+        normalize_mbta_root_refs(schema.get(keyword))
 
 
 class Projection:
-    """Validate an event, expand nested lists, and project a fixed Arrow schema."""
+    """Validate and retain the complete schema-defined event as one Delta row."""
 
     def __init__(self, event_type: str, config: TableConfig, bundle: SchemaBundle) -> None:
         self.event_type = event_type
         self.config = config
-        root, self.validator = bundle.root(config.schema)
-        contexts = {"event": root}
-        for expansion in config.expand:
-            contexts[expansion.alias] = contexts[expansion.context].at(expansion.path).items()
-        fields = [
-            pa.field(
-                name,
-                (
-                    override_type(column.output_type)
-                    if column.output_type is not None
-                    else contexts[column.context].at(column.path).arrow_type()
-                ),
-            )
-            for name, column in config.columns.items()
-        ]
+        self.root, self.validator = bundle.root(config.schema, event_type)
+        if not pa.types.is_struct(self.root.dtype):
+            raise ValueError("An event schema must define an object with named fields")
+        if any(name.lower().startswith("lamp_") for name in self.root.fields):
+            raise ValueError("Schema uses reserved lamp_ metadata fields")
         self.partition_columns = ["lamp_event_date"]
         if config.partition == "hour":
             self.partition_columns.append("lamp_event_hour")
         self.schema = pa.schema(
-            fields
+            list(self.root.dtype)
             + [pa.field("lamp_row_id", pa.string(), nullable=False)]
             + [pa.field(name, pa.string(), nullable=False) for name in self.partition_columns]
         )
 
-    def rows(self, event: dict[str, Any]) -> list[dict[str, Any]]:
-        """Produce all rows for one immutable CloudEvent."""
+    def row(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Validate before conversion; never discard unknown input fields."""
         if event.get("type") != self.event_type or event.get("specversion") != "1.0":
             raise ValueError("Unexpected CloudEvent type or specversion")
         if any(not isinstance(event.get(key), str) or not event[key] for key in ("id", "source")):
             raise ValueError("CloudEvents require nonempty string id and source")
         error = next(self.validator.iter_errors(event), None)
         if error is not None:
-            # Do not include payloads or validation messages that may contain PII.
             raise ValueError(
                 f"Invalid {self.event_type} event at /{'/'.join(map(str, error.absolute_path))}: {error.validator}"
             )
-        event_time = select(event, self.config.event_time)
+        event_time: Any = event
+        for part in pointer_parts(self.config.event_time):
+            event_time = event_time.get(part) if isinstance(event_time, dict) else None
         if not isinstance(event_time, str):
             raise ValueError("Event partition time must be a non-null timestamp string")
         instant = timestamp(event_time)
-        rows = []
-        for context, indices in self.contexts(event):
-            row = {
-                name: convert(select(context[column.context], column.path), self.schema.field(name).type)
-                for name, column in self.config.columns.items()
-            }
-            identity = json.dumps([event["source"], event["id"], indices], separators=(",", ":"))
-            row["lamp_row_id"] = hashlib.sha256(identity.encode()).hexdigest()
-            row["lamp_event_date"] = instant.strftime("%Y-%m-%d")
-            if self.config.partition == "hour":
-                row["lamp_event_hour"] = instant.strftime("%H")
-            rows.append(row)
-        return rows
-
-    def contexts(self, event: dict[str, Any]) -> list[tuple[dict[str, Any], list[int]]]:
-        """Expand one nested chain, retaining parent contexts and stable array indices."""
-        contexts: list[tuple[dict[str, Any], list[int]]] = [({"event": event}, [])]
-        for expansion in self.config.expand:
-            expanded = []
-            for context, indices in contexts:
-                items = select(context[expansion.context], expansion.path)
-                if items is not None and not isinstance(items, list):
-                    raise ValueError("Expansion requires an array")
-                if not items and expansion.preserve_parent:
-                    expanded.append(({**context, expansion.alias: None}, indices + [-1]))
-                for index, item in enumerate(items or []):
-                    expanded.append(({**context, expansion.alias: item}, indices + [index]))
-            contexts = expanded
-        return contexts
+        row = self.root.convert(event)
+        identity = json.dumps([event["source"], event["id"]], separators=(",", ":"))
+        row["lamp_row_id"] = hashlib.sha256(identity.encode()).hexdigest()
+        row["lamp_event_date"] = instant.strftime("%Y-%m-%d")
+        if self.config.partition == "hour":
+            row["lamp_event_hour"] = instant.strftime("%H")
+        return row
 
     def table(self, rows: list[dict[str, Any]]) -> pa.Table:
         """Deduplicate repeated deliveries within a batch before an insert-only merge."""

@@ -1,133 +1,202 @@
-"""Schema compilation, explicit expansion, and fail-closed projection behavior."""
+"""Complete schema-derived rows, strict fields, and schema-defined union encoding."""
 
-from dataclasses import replace
 import json
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
 
 import pyarrow as pa
 import pytest
 
-from lamp_py.event_ingestion.config import Column, Expansion
 from lamp_py.event_ingestion.projection import Projection, SchemaBundle
 from .conftest import Setup
 
 
 def projection(setup: Setup) -> Projection:
-    """Compile the configured test event."""
-    return Projection("test.event", setup.config.tables["test.event"], SchemaBundle(setup.config.schema_dir))
+    """Compile the configured test event from the repository-style schema bundle."""
+    return Projection("test.event", setup.config.tables["test.event"], SchemaBundle(Path(setup.config.schema_dir)))
 
 
-def test_nested_expansion_and_schema_types(setup: Setup) -> None:
-    """Repeat parent fields, resolve refs/allOf, preserve nulls and normalize event partitions."""
+def add_property(setup: Setup, definition: dict[str, Any]) -> None:
+    """Extend the fixture's schema, not a separate ingestion specification."""
+    path = Path(setup.config.schema_dir) / "event.json"
+    schema = json.loads(path.read_text())
+    schema["properties"]["data"]["properties"]["value"] = definition
+    path.write_text(json.dumps(schema))
+
+
+def test_full_event_schema_types(setup: Setup) -> None:
+    """Retain the envelope and nested lists/structs without a column mapping."""
     compiled = projection(setup)
-    rows = compiled.rows(setup.event)
-    assert [row["trip_id"] for row in rows] == ["trip-1", "trip-1", "trip-2"]
-    assert [row["delay"] for row in rows] == [12, None, None]
-    assert {row["lamp_event_date"] for row in rows} == {"2026-11-20"}
-    assert {row["lamp_event_hour"] for row in rows} == {"04"}
-    assert len({row["lamp_row_id"] for row in rows}) == 3
-    assert compiled.schema.field("delay").type == pa.int64()
-    assert compiled.schema.field("event_time").type == pa.timestamp("us", tz="UTC")
-    assert compiled.table(rows + rows).num_rows == 3
+    row = compiled.row(setup.event)
+    assert row["id"] == setup.event["id"]
+    assert row["source"] == setup.event["source"]
+    assert [trip["id"] for trip in row["data"]["trips"]] == ["trip-1", "trip-2"]
+    assert [stop["delay"] for trip in row["data"]["trips"] for stop in trip["stops"]] == [12, None, None]
+    assert row["lamp_event_date"] == "2026-11-20"
+    assert row["lamp_event_hour"] == "04"
+    assert compiled.schema.field("time").type == pa.timestamp("us", tz="UTC")
+    assert compiled.schema.field("specversion").type == pa.string()
+    assert compiled.table([row, row]).num_rows == 1
 
 
-@pytest.mark.parametrize("path", ["/not_declared", "/data"])
-def test_no_inferred_output_type(setup: Setup, path: str) -> None:
-    """An undeclared path or nested untyped field fails before reading any events."""
-    config = setup.config.tables["test.event"]
-    if path == "/data":
-        schema_path = setup.config.schema_dir / "event.json"
-        schema = json.loads(schema_path.read_text())
-        schema["properties"]["data"]["properties"]["unknown"] = {}
-        schema_path.write_text(json.dumps(schema))
-    setup.config.tables["test.event"] = replace(config, columns={"value": Column(path)})
-    with pytest.raises(ValueError, match="explicit output_type"):
+@pytest.mark.parametrize("level", ["envelope", "payload", "array_item"])
+def test_unknown_fields_rejected_recursively(setup: Setup, level: str) -> None:
+    """Permissive upstream additionalProperties must not silently drop new event fields."""
+    containers = {
+        "envelope": setup.event,
+        "payload": setup.event["data"],
+        "array_item": setup.event["data"]["trips"][0]["stops"][0],
+    }
+    containers[level]["unexpected"] = "private-value"
+    with pytest.raises(ValueError, match="Undeclared fields") as error:
+        projection(setup).row(setup.event)
+    assert "private-value" not in str(error.value)
+
+
+def test_no_inferred_types(setup: Setup) -> None:
+    """An untyped field fails even when no incoming event includes it."""
+    add_property(setup, {})
+    with pytest.raises(ValueError, match="explicitly declare"):
         projection(setup)
-    setup.config.tables["test.event"] = replace(config, columns={"value": Column("/not_declared", output_type="int64")})
-    assert projection(setup).rows(setup.event)[0]["value"] is None
 
 
-def test_validation_is_not_projection_or_override(setup: Setup) -> None:
-    """Permitted unmapped additions are ignored, but invalid mapped data still fails validation."""
-    setup.event["data"]["extra"] = {"unexpected": "permitted"}
-    assert len(projection(setup).rows(setup.event)) == 3
+def test_schema_validation_still_applies(setup: Setup) -> None:
+    """A correct field name does not bypass the schema's value validation."""
     setup.event["data"]["trips"][0]["stops"][0]["delay"] = "private-invalid-value"
     with pytest.raises(ValueError, match="Invalid test.event") as error:
-        projection(setup).rows(setup.event)
+        projection(setup).row(setup.event)
     assert "private-invalid-value" not in str(error.value)
 
 
-@pytest.mark.parametrize("preserve, expected", [(False, 0), (True, 1)])
-def test_empty_expansion(setup: Setup, preserve: bool, expected: int) -> None:
-    """Empty and missing lists have explicit inner/outer expansion semantics."""
-    config = setup.config.tables["test.event"]
-    setup.config.tables["test.event"] = replace(
-        config,
-        expand=[
-            Expansion("/data/trips", "trip", preserve_parent=preserve),
-            Expansion("/stops", "stop", context="trip", preserve_parent=preserve),
-        ],
-    )
+def test_empty_list_preserves_event(setup: Setup) -> None:
+    """An event with empty arrays still produces exactly one row."""
     setup.event["data"]["trips"] = []
-    rows = projection(setup).rows(setup.event)
-    assert len(rows) == expected
-    if preserve:
-        assert rows[0]["trip_id"] is None
-        assert rows[0]["stop_id"] is None
-
-
-def test_no_implicit_cartesian_product(setup: Setup) -> None:
-    """Independent list expansions must not silently multiply rows."""
-    with pytest.raises(ValueError, match="nested chain"):
-        replace(
-            setup.config.tables["test.event"],
-            expand=[Expansion("/data/trips", "trip"), Expansion("/data/other", "other")],
-        )
-
-
-def test_typed_list_and_override_range(setup: Setup) -> None:
-    """Unexpanded arrays keep declared element types; overrides do not bypass range checks."""
-    config = setup.config.tables["test.event"]
-    setup.config.tables["test.event"] = replace(
-        config,
-        expand=[Expansion("/data/trips", "trip")],
-        columns={"stops": Column("/stops", context="trip")},
-    )
     compiled = projection(setup)
-    assert pa.types.is_list(compiled.schema.field("stops").type)
-    assert compiled.table(compiled.rows(setup.event)).num_rows == 2
-    setup.config.tables["test.event"] = replace(
-        config, columns={"delay": Column("/delay", context="stop", output_type="int16")}
-    )
-    setup.event["data"]["trips"][0]["stops"][0]["delay"] = 32768
-    with pytest.raises(pa.ArrowInvalid):
-        projection(setup).rows(setup.event)
+    table = compiled.table([compiled.row(setup.event)])
+    assert table.num_rows == 1
+    assert table["data"].to_pylist()[0]["trips"] == []
 
 
 @pytest.mark.parametrize("value", [None, "2026-11-20T12:00:00", "not-a-time"])
 def test_invalid_partition_time(setup: Setup, value: str | None) -> None:
-    """Neither missing nor unzoned timestamps silently fall back to ingestion time."""
+    """Partition times never fall back to arrival time."""
     setup.event["time"] = value
     with pytest.raises(ValueError):
-        projection(setup).rows(setup.event)
+        projection(setup).row(setup.event)
 
 
-def test_explicit_union_override_and_json_pointer_escaping(setup: Setup) -> None:
-    """Ambiguous union columns require overrides; escaped property names select the right value."""
-    schema_path = setup.config.schema_dir / "event.json"
-    schema = json.loads(schema_path.read_text())
-    schema["properties"]["data"]["properties"]["a/b~c"] = {"oneOf": [{"type": "string"}, {"type": "integer"}]}
-    schema_path.write_text(json.dumps(schema))
-    config = replace(
-        setup.config.tables["test.event"],
-        expand=[],
-        columns={"value": Column("/data/a~1b~0c")},
+@pytest.mark.parametrize("value", [False, True, 1, 1.25, "1", "false", 'a"b', None])
+def test_union_encodes_only_ambiguous_fields(setup: Setup, value: Any) -> None:
+    """JSON preserves the original type of a mixed-type field, while other fields stay typed."""
+    add_property(setup, {"anyOf": [{"type": kind} for kind in ("number", "string", "boolean", "null")]})
+    setup.event["data"]["value"] = value
+    compiled = projection(setup)
+    row = compiled.row(setup.event)
+    encoded = row["data"]["value"]
+    if value is None:
+        assert encoded is None
+    else:
+        assert json.loads(encoded) == value
+        assert type(json.loads(encoded)) is type(value)
+    assert row["id"] == "event-1"
+    assert compiled.schema.field("data").type.field("value").type == pa.string()
+    assert (
+        compiled.schema.field("data")
+        .type.field("trips")
+        .type.value_type.field("stops")
+        .type.value_type.field("delay")
+        .type
+        == pa.int64()
     )
-    setup.config.tables["test.event"] = config
-    with pytest.raises(ValueError, match="Union schema"):
-        projection(setup)
-    setup.config.tables["test.event"] = replace(config, columns={"value": Column("/data/a~1b~0c", output_type="int64")})
-    setup.event["data"]["a/b~c"] = 5
-    assert projection(setup).rows(setup.event)[0]["value"] == 5
-    setup.event["data"]["a/b~c"] = "five"
-    with pytest.raises(ValueError, match="Integer output"):
-        projection(setup).rows(setup.event)
+
+
+def test_unknown_fields_inside_json_union_are_rejected(setup: Setup) -> None:
+    """JSON encoding must not provide an escape hatch for undeclared object properties."""
+    add_property(
+        setup,
+        {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "object", "properties": {"declared": {"type": "string"}}},
+            ]
+        },
+    )
+    setup.event["data"]["value"] = {"declared": "ok"}
+    assert json.loads(projection(setup).row(setup.event)["data"]["value"]) == {"declared": "ok"}
+    setup.event["data"]["value"]["extra"] = 1
+    with pytest.raises(ValueError, match="Undeclared fields"):
+        projection(setup).row(setup.event)
+
+
+def test_umbrella_schema_selects_payload_by_type(setup: Setup, caplog: pytest.LogCaptureFixture) -> None:
+    """RailDS-style envelope refs and discriminated payloads compile without a parallel ingestion schema."""
+    base = {
+        "$id": "https://github.com/mbta/schemas/blob/main/schemas/base.json",
+        "type": "object",
+        "properties": {
+            "id": {"type": "string"},
+            "source": {"type": "string"},
+            "type": {"type": "string"},
+            "specversion": {"type": "string"},
+            "time": {"type": "string", "format": "date-time"},
+            "data": {"anyOf": [{"type": "object"}, {"type": "array"}, {"type": "string"}]},
+        },
+    }
+    payload = {
+        "$id": "https://github.com/mbta/schemas/blob/main/schemas/payload.json",
+        "type": "object",
+        "properties": {"value": {"anyOf": [{"type": "number"}, {"type": "boolean"}, {"type": "string"}]}},
+        "required": ["value"],
+    }
+    umbrella = {
+        "$id": "https://github.com/mbta/schemas/blob/main/schemas/umbrella.json",
+        "$ref": "base.json",
+        "properties": {"specversion": {"const": "1.0"}},
+        "oneOf": [
+            {"properties": {"type": {"const": "test.event"}, "data": {"$ref": "payload.json#/"}}},
+            {
+                "properties": {
+                    "type": {"const": "other.event"},
+                    "data": {"type": "object", "properties": {"other_only": {"type": "integer"}}},
+                }
+            },
+        ],
+    }
+    for name, schema in [("base.json", base), ("payload.json", payload), ("umbrella.json", umbrella)]:
+        (Path(setup.config.schema_dir) / name).write_text(json.dumps(schema))
+    setup.config.tables["test.event"] = replace(setup.config.tables["test.event"], schema="umbrella.json")
+    setup.event["data"] = {"value": True}
+    compiled = projection(setup)
+    assert compiled.schema.field("data").type.names == ["value"]
+    assert compiled.row(setup.event)["data"]["value"] == "true"
+    assert "Normalizing MBTA schema root reference" in caplog.text
+    assert json.loads((Path(setup.config.schema_dir) / "umbrella.json").read_text()) == umbrella
+    setup.event["data"]["other_only"] = 1
+    with pytest.raises(ValueError, match="Undeclared fields"):
+        compiled.row(setup.event)
+
+
+def test_union_of_typed_objects_preserves_all_declared_fields(setup: Setup) -> None:
+    """Object alternatives stay structs; shape does not depend on which event arrives first."""
+    add_property(
+        setup,
+        {
+            "oneOf": [
+                {"type": "object", "properties": {"left": {"type": "string"}}, "required": ["left"]},
+                {"type": "object", "properties": {"right": {"type": "integer"}}, "required": ["right"]},
+            ]
+        },
+    )
+    compiled = projection(setup)
+    setup.event["data"]["value"] = {"right": 2}
+    assert compiled.row(setup.event)["data"]["value"] == {"left": None, "right": 2}
+    setup.event["data"]["value"] = {"left": "a"}
+    assert compiled.row(setup.event)["data"]["value"] == {"left": "a", "right": None}
+
+
+def test_string_union_does_not_apply_optional_date_format(setup: Setup) -> None:
+    """A format applying to only one alternative must not constrain all string values."""
+    add_property(setup, {"anyOf": [{"type": "string", "format": "date"}, {"type": "string"}]})
+    setup.event["data"]["value"] = "not a date"
+    assert projection(setup).row(setup.event)["data"]["value"] == "not a date"

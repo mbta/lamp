@@ -1,11 +1,11 @@
 """Declarative source, projection, and destination configuration."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
-from typing import Any, Literal
+from typing import Literal
 
 
 def timestamp(value: str) -> datetime:
@@ -26,104 +26,61 @@ def pointer_parts(path: str) -> list[str]:
 
 
 @dataclass(frozen=True)
-class Column:
-    """An output column selected from an event or expansion context."""
-
-    path: str
-    context: str = "event"
-    output_type: Any = None
-
-
-@dataclass(frozen=True)
-class Expansion:
-    """Expand a list into rows, optionally preserving empty parents."""
-
-    path: str
-    alias: str
-    context: str = "event"
-    preserve_parent: bool = False
-
-
-@dataclass(frozen=True)
 class TableConfig:
     """One destination per complete CloudEvent type, across all sources."""
 
     schema: str
     destination: str
-    columns: dict[str, Column]
-    expand: list[Expansion] = field(default_factory=list)
     event_time: str = "/time"
     partition: Literal["day", "hour"] = "day"
 
     def __post_init__(self) -> None:
         if not self.schema or not self.destination:
             raise ValueError("A table needs a schema file and a nonempty destination")
-        if not self.columns or self.partition not in ("day", "hour"):
-            raise ValueError("A table needs columns and day/hour partitioning")
-        for name, column in self.columns.items():
-            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", name) or name.lower().startswith("lamp_"):
-                raise ValueError(f"Invalid or reserved output column: {name}")
-            pointer_parts(column.path)
-        if len({name.lower() for name in self.columns}) != len(self.columns):
-            raise ValueError("Output columns must be unique ignoring case")
-        contexts = {"event"}
-        parent = "event"
-        for expansion in self.expand:
-            if expansion.context != parent or expansion.alias in contexts:
-                raise ValueError("Expansions must form one nested chain with unique aliases")
-            if not isinstance(expansion.preserve_parent, bool):
-                raise ValueError("preserve_parent must be a boolean")
-            pointer_parts(expansion.path)
-            contexts.add(expansion.alias)
-            parent = expansion.alias
-        if any(column.context not in contexts for column in self.columns.values()):
-            raise ValueError("Column references an undefined expansion context")
+        if self.partition not in ("day", "hour"):
+            raise ValueError("A table needs day/hour partitioning")
         pointer_parts(self.event_time)
 
 
 @dataclass(frozen=True)
 class SourceConfig:
-    """An immutable S3 source ordered by a cursor captured from its keys."""
+    """Immutable S3 objects or local files ordered by their source-relative paths."""
 
     name: str
-    bucket: str
-    prefix: str
-    key_pattern: str
     types: list[str]
-    cursor_type: Literal["integer", "timestamp", "string"] = "string"
+    bucket: str | None = None
+    prefix: str = ""
+    path: str | None = None
     start_at: str | None = None
 
     def __post_init__(self) -> None:
+        if (bool(self.bucket) == bool(self.path)) or (self.path and self.prefix):
+            raise ValueError(
+                f"Specify either bucket/prefix or a local path ({self.bucket}, {self.path}, {self.prefix})"
+            )
         if not re.fullmatch(r"[A-Za-z0-9_-]+", self.name):
             raise ValueError("Source names must be nonempty letters, digits, underscores or hyphens")
-        if "cursor" not in re.compile(self.key_pattern).groupindex:
-            raise ValueError("key_pattern must contain a named 'cursor' group")
-        if not self.types or self.cursor_type not in ("integer", "timestamp", "string"):
-            raise ValueError("A source needs event types and a supported cursor_type")
-        if self.start_at is not None:
-            self.order(self.start_at)
-
-    def order(self, value: str) -> tuple[int, str]:
-        """Compare cursors numerically, chronologically, or lexicographically."""
-        if self.cursor_type == "integer":
-            return int(value), ""
-        if self.cursor_type == "timestamp":
-            return 0, timestamp(value).isoformat()
-        return 0, value
+        if not self.types:
+            raise ValueError("A source needs event types")
 
 
 @dataclass(frozen=True)
 class Config:
-    """Service configuration; schema files are a locally provisioned pinned bundle."""
+    """Service configuration with a pinned schema bundle in S3 or on disk."""
 
-    schema_dir: Path
-    checkpoint_bucket: str
-    checkpoint_prefix: str
+    schema_dir: Path | str
     sources: list[SourceConfig]
     tables: dict[str, TableConfig]
+    checkpoint_bucket: str | None = None
+    checkpoint_prefix: str = ""
+    checkpoint_dir: str | None = None
     poll_seconds: int = 60
 
     def __post_init__(self) -> None:
+        if bool(self.checkpoint_bucket) == bool(self.checkpoint_dir) or (
+            self.checkpoint_dir and self.checkpoint_prefix
+        ):
+            raise ValueError("Specify either checkpoint_bucket/prefix or checkpoint_dir")
         if self.poll_seconds <= 0 or not self.sources or not self.tables:
             raise ValueError("Configure sources, tables and a positive poll interval")
         if len({source.name for source in self.sources}) != len(self.sources):
@@ -141,15 +98,16 @@ def load_config(path: Path) -> Config:
     raw = json.loads(path.read_text())
     tables = {}
     for event_type, definition in raw.pop("tables").items():
-        columns = {
-            name: Column(**{("context" if key == "from" else key): value for key, value in column.items()})
-            for name, column in definition.pop("columns").items()
-        }
-        expansions = [
-            Expansion(**{({"from": "context", "as": "alias"}.get(key, key)): value for key, value in expansion.items()})
-            for expansion in definition.pop("expand", [])
-        ]
-        tables[event_type] = TableConfig(columns=columns, expand=expansions, **definition)
-    sources = [SourceConfig(**source) for source in raw.pop("sources")]
-    schema_dir = (path.parent / raw.pop("schema_dir")).resolve()
+        if not definition["destination"].startswith("s3://"):
+            definition["destination"] = str((path.parent / definition["destination"]).resolve())
+        tables[event_type] = TableConfig(**definition)
+    sources = []
+    for source in raw.pop("sources"):
+        if source.get("path"):
+            source["path"] = str((path.parent / source["path"]).resolve())
+        sources.append(SourceConfig(**source))
+    if raw.get("checkpoint_dir"):
+        raw["checkpoint_dir"] = str((path.parent / raw["checkpoint_dir"]).resolve())
+    schema_source = raw.pop("schema_dir")
+    schema_dir = schema_source if schema_source.startswith("s3://") else (path.parent / schema_source).resolve()
     return Config(schema_dir=schema_dir, tables=tables, sources=sources, **raw)

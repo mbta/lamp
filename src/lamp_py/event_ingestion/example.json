@@ -1,43 +1,22 @@
 {
-  "schema_dir": "./schemas",
+  "schema_dir": "s3://REPLACE-WITH-SCHEMA-BUCKET/releases/REPLACE-WITH-SCHEMA-REVISION/schemas/",
   "checkpoint_bucket": "REPLACE-WITH-PRIVATE-STATE-BUCKET",
   "checkpoint_prefix": "lamp/event-ingestion",
   "poll_seconds": 60,
   "sources": [
     {
-      "name": "glides",
+      "name": "railds",
       "bucket": "REPLACE-WITH-INCOMING-BUCKET",
-      "prefix": "cloudevents/glides/",
-      "key_pattern": "sent_at=(?P<cursor>[^/]+)/[^/]+\\.ndjson(?:\\.gz)?",
-      "cursor_type": "timestamp",
-      "types": ["com.mbta.ctd.glides.editors_changed.v1"]
+      "prefix": "cloudevents/railds/",
+      "types": ["com.mbta.railds.control-system.variables.v1"]
     }
   ],
   "tables": {
-    "com.mbta.ctd.glides.editors_changed.v1": {
-      "schema": "com.mbta.ctd.glides.editors_changed.v1.json",
-      "destination": "s3://REPLACE-WITH-PRIVATE-OUTPUT-BUCKET/lamp/events/glides_editors_changed",
+    "com.mbta.railds.control-system.variables.v1": {
+      "schema": "com.mbta.railds.json",
+      "destination": "s3://REPLACE-WITH-PRIVATE-OUTPUT-BUCKET/lamp/events/railds_variables",
       "event_time": "/time",
-      "partition": "day",
-      "expand": [
-        {"from": "event", "path": "/data/changes", "as": "change"}
-      ],
-      "columns": {
-        "event_id": {"path": "/id"},
-        "event_source": {"path": "/source"},
-        "event_time": {"path": "/time"},
-        "change_type": {"from": "change", "path": "/type"},
-        "gtfs_location_id": {
-          "from": "change",
-          "path": "/location/gtfsId",
-          "output_type": "string"
-        },
-        "tods_location_id": {
-          "from": "change",
-          "path": "/location/todsId",
-          "output_type": "string"
-        }
-      }
+      "partition": "day"
     }
   }
 }
