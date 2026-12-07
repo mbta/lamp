@@ -315,11 +315,5 @@ class Projection:
         return row
 
     def table(self, rows: list[dict[str, Any]]) -> pa.Table:
-        """Deduplicate repeated deliveries within a batch before an insert-only merge."""
-        unique: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            identity = row["lamp_row_id"]
-            if identity in unique and unique[identity] != row:
-                raise ValueError("Repeated event identity has conflicting output values")
-            unique[identity] = row
-        return pa.Table.from_pylist(list(unique.values()), schema=self.schema)
+        """Convert every validated event to a row, including repeat deliveries."""
+        return pa.Table.from_pylist(rows, schema=self.schema)

@@ -27,45 +27,32 @@ from lamp_py.runtime_utils.process_logger import ProcessLogger
 
 
 def write_rows(projection: Projection, rows: list[dict[str, Any]], profile: SourceProfile | None = None) -> None:
-    """Insert previously unseen event identities without schema evolution."""
+    """Append validated events without scanning target rows or evolving the schema."""
     if not rows:
         return
 
     with measure(profile, "arrow_conversion"):
         data = projection.table(rows)
-    destination = projection.config.destination
-
     try:
         with measure(profile, "delta_open"):
-            target = DeltaTable(destination)
+            target = DeltaTable(projection.config.destination)
     except TableNotFoundError:
-        with measure(profile, "delta_create"):
-            write_deltalake(
-                destination,
-                data,
-                mode="error",
-                partition_by=projection.partition_columns,
-                writer_properties=WriterProperties(compression="ZSTD"),
-            )
-        return
+        target = None
 
-    if not pa.schema(target.schema().to_arrow()).equals(data.schema):
-        raise ValueError(f"Delta schema differs from configured projection for {projection.event_type}")
+    if target is not None:
+        if not pa.schema(target.schema().to_arrow()).equals(data.schema):
+            raise ValueError(f"Delta schema differs from configured projection for {projection.event_type}")
 
-    if target.metadata().partition_columns != projection.partition_columns:
-        raise ValueError(f"Delta partitioning differs from configuration for {projection.event_type}")
+        if target.metadata().partition_columns != projection.partition_columns:
+            raise ValueError(f"Delta partitioning differs from configuration for {projection.event_type}")
 
-    with measure(profile, "delta_merge"):
-        (
-            target.merge(
-                data,
-                predicate="target.lamp_row_id = incoming.lamp_row_id",
-                source_alias="incoming",
-                target_alias="target",
-                writer_properties=WriterProperties(compression="ZSTD"),
-            )
-            .when_not_matched_insert_all()
-            .execute()
+    with measure(profile, "delta_create" if target is None else "delta_append"):
+        write_deltalake(
+            projection.config.destination if target is None else target,
+            data,
+            mode="append",
+            partition_by=projection.partition_columns,
+            writer_properties=WriterProperties(compression="ZSTD"),
         )
 
 

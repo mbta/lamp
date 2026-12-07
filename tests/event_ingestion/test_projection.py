@@ -37,7 +37,7 @@ def test_full_event_schema_types(setup: Setup) -> None:
     assert row["lamp_event_hour"] == "04"
     assert compiled.schema.field("time").type == pa.timestamp("us", tz="UTC")
     assert compiled.schema.field("specversion").type == pa.string()
-    assert compiled.table([row, row]).num_rows == 1
+    assert compiled.table([row]).num_rows == 1
 
 
 @pytest.mark.parametrize("level", ["envelope", "payload", "array_item"])

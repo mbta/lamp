@@ -27,8 +27,8 @@ def local_delta(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Redirect Delta I/O without adding a local mode to the service."""
     writer = pipeline.write_deltalake
 
-    def write_local(destination: str, *args: Any, **kwargs: Any) -> None:
-        writer(delta_path(tmp_path, destination), *args, **kwargs)
+    def write_local(destination: str | DeltaTable, *args: Any, **kwargs: Any) -> None:
+        writer(delta_path(tmp_path, destination) if isinstance(destination, str) else destination, *args, **kwargs)
 
     monkeypatch.setattr(pipeline, "DeltaTable", lambda destination: DeltaTable(delta_path(tmp_path, destination)))
     monkeypatch.setattr(pipeline, "write_deltalake", write_local)
@@ -46,7 +46,7 @@ def target(path: Path) -> DeltaTable:
 
 
 def test_unordered_arrivals_are_archived(setup: Setup, primary_path: Path) -> None:
-    """List multiple pages, then accept a newly arrived key that sorts earlier."""
+    """Append repeat deliveries across files and accept later arrivals with earlier keys."""
     setup.add("events/z/b.ndjson", setup.event)
     setup.add("events/y/a.ndjson", setup.event)
     setup.s3.data["incoming", "events/"] = b""
@@ -56,19 +56,19 @@ def test_unordered_arrivals_are_archived(setup: Setup, primary_path: Path) -> No
     for key, body in originals.items():
         assert setup.s3.data["archive", key] == body
         assert ("incoming", key) not in setup.s3.data
-    assert target(primary_path).to_pyarrow_table().num_rows == 1
+    assert target(primary_path).to_pyarrow_table()["id"].to_pylist() == ["event-1", "event-1"]
     setup.add("events/a/b.json", {**setup.event, "id": "event-2"})
     setup.s3.reads.clear()
     service.run_once()
     service.run_once()
     assert setup.s3.reads == ["events/a/b.json"]
-    assert target(primary_path).to_pyarrow_table().num_rows == 2
+    assert target(primary_path).to_pyarrow_table().num_rows == 3
     assert all("lamp_event_date=2026-11-20/lamp_event_hour=04/" in uri for uri in target(primary_path).file_uris())
 
 
 @pytest.mark.parametrize("operation", ["copy", "delete"])
-def test_crash_after_delta_commit_is_retry_safe(setup: Setup, primary_path: Path, operation: str) -> None:
-    """A new process retries a committed object without duplicating event rows."""
+def test_archive_failure_retry_appends_again(setup: Setup, primary_path: Path, operation: str) -> None:
+    """If archiving failed after a commit, retry appends again before archiving."""
     key = "events/sequence=1/a.ndjson"
     setup.add(key, setup.event)
     original = setup.s3.data["incoming", key]
@@ -80,7 +80,7 @@ def test_crash_after_delta_commit_is_retry_safe(setup: Setup, primary_path: Path
     assert (("archive", key) in setup.s3.data) == (operation == "delete")
     setup.s3.fail = None
     Ingestion(setup.config, setup.s3).run_once()
-    assert target(primary_path).to_pyarrow_table().num_rows == 1
+    assert target(primary_path).to_pyarrow_table()["id"].to_pylist() == ["event-1", "event-1"]
     assert setup.s3.data["archive", key] == original
     assert ("incoming", key) not in setup.s3.data
 
@@ -91,16 +91,16 @@ def test_gzip_arrays_and_unknown_types(setup: Setup, primary_path: Path) -> None
     setup.s3.data["incoming", key] = gzip.compress(json.dumps([setup.event, setup.event]).encode())
     service = Ingestion(setup.config, setup.s3)
     service.run_once()
-    assert target(primary_path).to_pyarrow_table().num_rows == 1
+    assert target(primary_path).to_pyarrow_table()["id"].to_pylist() == ["event-1", "event-1"]
     empty = {**setup.event, "id": "empty", "data": {"trips": []}}
     setup.add("events/sequence=2/b.ndjson", empty, {"type": "unconfigured"})
     service.run_once()
     assert ("archive", "events/sequence=2/b.ndjson") in setup.s3.data
-    assert target(primary_path).to_pyarrow_table().num_rows == 2
+    assert target(primary_path).to_pyarrow_table().num_rows == 3
     setup.add("events/sequence=3/c.ndjson", {"type": "unconfigured"})
     service.run_once()
     assert ("archive", "events/sequence=3/c.ndjson") in setup.s3.data
-    assert target(primary_path).to_pyarrow_table().num_rows == 2
+    assert target(primary_path).to_pyarrow_table().num_rows == 3
 
 
 @pytest.mark.parametrize("malformed", [False, True])
@@ -151,10 +151,10 @@ def test_shared_type_routes_to_one_table(setup: Setup, primary_path: Path) -> No
     }
 
 
-def test_partial_multitable_write_retries_without_duplicates(
+def test_partial_multitable_write_retry_appends_to_both_tables(
     setup: Setup, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, primary_path: Path
 ) -> None:
-    """A failure in the second table cannot acknowledge the object or duplicate its first table."""
+    """A failure in the second table leaves the object pending; retry appends to both."""
     second = replace(
         setup.config.tables["test.event"],
         destination=setup.config.tables["test.event"].destination + "-second",
@@ -183,7 +183,7 @@ def test_partial_multitable_write_retries_without_duplicates(
     assert ("archive", "events/sequence=1/a.ndjson") not in setup.s3.data
     monkeypatch.setattr(pipeline, "write_rows", writer)
     Ingestion(setup.config, setup.s3).run_once()
-    assert target(primary_path).to_pyarrow_table().num_rows == 1
+    assert target(primary_path).to_pyarrow_table().num_rows == 2
     assert DeltaTable(delta_path(tmp_path, second.destination)).to_pyarrow_table().num_rows == 1
     assert set(setup.s3.data) == {("archive", "events/sequence=1/a.ndjson")}
 
@@ -241,7 +241,7 @@ def test_new_fields_block_writes_and_archive(setup: Setup, primary_path: Path) -
 
 
 def test_profile_summarizes_source_work(setup: Setup, caplog: pytest.LogCaptureFixture) -> None:
-    """Report separate create/merge timings and reset counters for the next poll."""
+    """Report separate create/append timings and reset counters for the next poll."""
     setup.add("events/a.ndjson", setup.event, {"type": "unconfigured"})
     setup.add("events/b.ndjson", {**setup.event, "id": "second"})
     input_bytes = sum(len(data) for data in setup.s3.data.values())
@@ -268,7 +268,7 @@ def test_profile_summarizes_source_work(setup: Setup, caplog: pytest.LogCaptureF
         "arrow_conversion": 2,
         "delta_open": 2,
         "delta_create": 1,
-        "delta_merge": 1,
+        "delta_append": 1,
         "s3_archive_copy": 2,
         "s3_input_delete": 2,
     }

@@ -60,7 +60,7 @@ validation. Compare `total_ms` to find where most time went, and divide by
 `calls` for the mean; `max_ms` shows the slowest invocation. The listing times
 cover page iteration (including the final exhaustion check), not work between
 pages. `read_decode_validate` includes the S3 download, decompression, parsing
-and schema validation. Arrow conversion, Delta open/create/MERGE, archive
+and schema validation. Arrow conversion, Delta open/create/append, archive
 copy and source delete are timed separately. Startup and polling sleeps are
 not included. A failed poll also reports partial timings.
 
@@ -147,10 +147,10 @@ The schema bundle can still be local.
 
 ## Retry, replay and operations
 
-`lamp_row_id` hashes `(source, id)`. Repeated deliveries must preserve the payload.
-Rows are deduplicated within a batch and written using insert-only Delta MERGE.
-This is an immutable event log, not CDC/entity-state reconstruction; conflicting
-payloads across separate input objects are not reconciled.
+`lamp_row_id` hashes `(source, id)` and is retained as an event identity, not
+enforced as a unique key. The service appends one row per allowed event,
+including repeat deliveries within or across input objects. This is an
+immutable event log, not CDC/entity-state reconstruction.
 
 The entire input object is parsed and its allowed events validated before its
 first table write. After all Delta writes succeed, the service conditionally
@@ -161,8 +161,9 @@ copy on retry. It never overwrites an unrelated archive object. Unknown-type-onl
 objects are also archived.
 
 S3 and Delta do not share a transaction. If a table write, copy, or delete fails,
-the poll stops; pending objects remain retryable and Delta MERGE skips rows
-already committed. A copy can be visible in both prefixes until deletion
+the poll stops and pending objects remain retryable. A retry after any Delta
+commit for that object can append duplicates, including after a partial
+multi-table write. A copy can be visible in both prefixes until deletion
 succeeds. Run one worker per destination/configuration set; conditional S3
 requests are not a lock around Delta writes. Keep the archive prefix reserved
 for this service so that other writers cannot invalidate its retry checks.
@@ -174,11 +175,11 @@ replay. Reconstruct every removed row, including all sources sharing a table;
 object keys need not align with event-time partitions. Schema changes require a
 deliberate migration or rebuild. When migrating from the checkpoint-based draft,
 remove checkpoint settings and `start_at` from the configuration. Files still
-in the incoming prefix are reprocessed and archived; existing event IDs in
-compatible Delta tables are not inserted again.
+in the incoming prefix are reprocessed and archived, even if they were
+previously ingested. This can append duplicate rows.
 
-Delta readers must read the transaction log rather than glob Parquet files, since
-merges leave obsolete files until vacuum. Compaction, retention, monitoring,
+Delta readers must read the transaction log rather than glob Parquet files, which
+may include obsolete or uncommitted files. Compaction, retention, monitoring,
 infrastructure deployment and concrete production sources remain operational work.
 S3 decoding and listing are streamed, but one object's rows are held in memory.
 The archive uses S3 `CopyObject`, which supports objects up to 5 GB.
