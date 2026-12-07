@@ -1,4 +1,4 @@
-"""Exercise actual local Delta commits with mocked S3 delivery and checkpoint failures."""
+"""Exercise real Delta commits with mocked S3 delivery and archive failures."""
 
 from copy import deepcopy
 from dataclasses import replace
@@ -12,131 +12,148 @@ from deltalake import DeltaTable
 import pytest
 
 from lamp_py.event_ingestion.pipeline import Ingestion
-from lamp_py.event_ingestion import pipeline
+from lamp_py.event_ingestion import pipeline, profiling
 from lamp_py.event_ingestion.projection import Projection
 from .conftest import Setup
 
 
-def target(setup: Setup) -> DeltaTable:
+def delta_path(root: Path, destination: str) -> Path:
+    """Translate a configured S3 URI to test-local Delta storage."""
+    return root / destination.removeprefix("s3://")
+
+
+@pytest.fixture(autouse=True)
+def local_delta(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Redirect Delta I/O without adding a local mode to the service."""
+    writer = pipeline.write_deltalake
+
+    def write_local(destination: str, *args: Any, **kwargs: Any) -> None:
+        writer(delta_path(tmp_path, destination), *args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "DeltaTable", lambda destination: DeltaTable(delta_path(tmp_path, destination)))
+    monkeypatch.setattr(pipeline, "write_deltalake", write_local)
+
+
+@pytest.fixture(name="primary_path")
+def primary_delta_path(setup: Setup, tmp_path: Path) -> Path:
+    """Return the on-disk Delta destination for the primary event type."""
+    return delta_path(tmp_path, setup.config.tables["test.event"].destination)
+
+
+def target(path: Path) -> DeltaTable:
     """Open the output created by the ingestion service."""
-    return DeltaTable(setup.config.tables["test.event"].destination)
+    return DeltaTable(path)
 
 
-def test_lexicographic_key_order_and_resume(setup: Setup) -> None:
-    """Sort whole relative keys as strings, and retain only the last committed key."""
-    setup.add("events/sequence=10/b.ndjson", setup.event)
-    setup.add("events/sequence=2/a.ndjson", setup.event)
+def test_unordered_arrivals_are_archived(setup: Setup, primary_path: Path) -> None:
+    """List multiple pages, then accept a newly arrived key that sorts earlier."""
+    setup.add("events/z/b.ndjson", setup.event)
+    setup.add("events/y/a.ndjson", setup.event)
+    setup.s3.data["incoming", "events/"] = b""
+    originals = {key: setup.s3.data["incoming", key] for key in ("events/z/b.ndjson", "events/y/a.ndjson")}
     service = Ingestion(setup.config, setup.s3)
     service.run_once()
-    assert [key for key in setup.s3.reads if key.startswith("events/sequence")] == [
-        "events/sequence=10/b.ndjson",
-        "events/sequence=2/a.ndjson",
-    ]
-    assert target(setup).to_pyarrow_table().num_rows == 1
-    event = {**setup.event, "id": "event-2"}
-    setup.add("events/sequence=2/b.json", event)
+    for key, body in originals.items():
+        assert setup.s3.data["archive", key] == body
+        assert ("incoming", key) not in setup.s3.data
+    assert target(primary_path).to_pyarrow_table().num_rows == 1
+    setup.add("events/a/b.json", {**setup.event, "id": "event-2"})
     setup.s3.reads.clear()
     service.run_once()
-    assert [key for key in setup.s3.reads if key.startswith("events/sequence")] == ["events/sequence=2/b.json"]
-    assert target(setup).to_pyarrow_table().num_rows == 2
-    state = json.loads(setup.s3.data["state", "events/test.json"])
-    assert state["last_key"] == "sequence=2/b.json"
-    assert state["last_etag"] == setup.s3.etag(setup.s3.data["incoming", "events/sequence=2/b.json"])
-    assert set(state) == {"fingerprint", "last_key", "last_etag"}
-    assert all("lamp_event_date=2026-11-20/lamp_event_hour=04/" in uri for uri in target(setup).file_uris())
+    service.run_once()
+    assert setup.s3.reads == ["events/a/b.json"]
+    assert target(primary_path).to_pyarrow_table().num_rows == 2
+    assert all("lamp_event_date=2026-11-20/lamp_event_hour=04/" in uri for uri in target(primary_path).file_uris())
 
 
-def test_crash_after_delta_commit_is_retry_safe(setup: Setup) -> None:
+@pytest.mark.parametrize("operation", ["copy", "delete"])
+def test_crash_after_delta_commit_is_retry_safe(setup: Setup, primary_path: Path, operation: str) -> None:
     """A new process retries a committed object without duplicating event rows."""
-    setup.add("events/sequence=1/a.ndjson", setup.event)
-    setup.s3.checkpoint_failure = True
-    with pytest.raises(RuntimeError, match="Checkpoint unavailable"):
+    key = "events/sequence=1/a.ndjson"
+    setup.add(key, setup.event)
+    original = setup.s3.data["incoming", key]
+    setup.s3.fail = operation
+    with pytest.raises(RuntimeError, match=f"{operation.capitalize()} unavailable"):
         Ingestion(setup.config, setup.s3).run_once()
-    assert target(setup).to_pyarrow_table().num_rows == 1
-    assert ("state", "events/test.json") not in setup.s3.data
-    setup.s3.checkpoint_failure = False
+    assert target(primary_path).to_pyarrow_table().num_rows == 1
+    assert setup.s3.data["incoming", key] == original
+    assert (("archive", key) in setup.s3.data) == (operation == "delete")
+    setup.s3.fail = None
     Ingestion(setup.config, setup.s3).run_once()
-    assert target(setup).to_pyarrow_table().num_rows == 1
-    assert ("state", "events/test.json") in setup.s3.data
+    assert target(primary_path).to_pyarrow_table().num_rows == 1
+    assert setup.s3.data["archive", key] == original
+    assert ("incoming", key) not in setup.s3.data
 
 
-def test_gzip_arrays_and_unknown_types(setup: Setup) -> None:
+def test_gzip_arrays_and_unknown_types(setup: Setup, primary_path: Path) -> None:
     """RFC-19 batches remain supported; empty payload arrays do not remove events."""
     key = "events/sequence=1/a.ndjson.gz"
     setup.s3.data["incoming", key] = gzip.compress(json.dumps([setup.event, setup.event]).encode())
     service = Ingestion(setup.config, setup.s3)
     service.run_once()
-    assert target(setup).to_pyarrow_table().num_rows == 1
+    assert target(primary_path).to_pyarrow_table().num_rows == 1
     empty = {**setup.event, "id": "empty", "data": {"trips": []}}
     setup.add("events/sequence=2/b.ndjson", empty, {"type": "unconfigured"})
     service.run_once()
-    assert json.loads(setup.s3.data["state", "events/test.json"])["last_key"] == "sequence=2/b.ndjson"
-    assert target(setup).to_pyarrow_table().num_rows == 2
+    assert ("archive", "events/sequence=2/b.ndjson") in setup.s3.data
+    assert target(primary_path).to_pyarrow_table().num_rows == 2
     setup.add("events/sequence=3/c.ndjson", {"type": "unconfigured"})
     service.run_once()
-    assert json.loads(setup.s3.data["state", "events/test.json"])["last_key"] == "sequence=3/c.ndjson"
-    assert target(setup).to_pyarrow_table().num_rows == 2
+    assert ("archive", "events/sequence=3/c.ndjson") in setup.s3.data
+    assert target(primary_path).to_pyarrow_table().num_rows == 2
 
 
 @pytest.mark.parametrize("malformed", [False, True])
-def test_invalid_object_does_not_commit_or_checkpoint(setup: Setup, malformed: bool) -> None:
-    """One bad record prevents writes from the entire object and blocks later input."""
+def test_invalid_object_does_not_commit_or_archive(setup: Setup, primary_path: Path, malformed: bool) -> None:
+    """One bad record prevents writes and archiving for the entire object."""
     invalid = deepcopy(setup.event)
     invalid["data"]["trips"][0]["stops"][0]["delay"] = "bad"
     key = "events/sequence=1/a.txt" if malformed else "events/sequence=1/a.ndjson"
     setup.add(key, setup.event, invalid)
     if malformed:
-        setup.s3.data["incoming", key] += b"\nnot-json"
         # A syntactically bad record after valid events must also block the whole object.
         setup.s3.data["incoming", key] = json.dumps(setup.event).encode() + b"\nnot-json"
-    setup.add("events/sequence=2/b.ndjson", setup.event)
     with pytest.raises(ValueError):
         Ingestion(setup.config, setup.s3).run_once()
-    assert not Path(setup.config.tables["test.event"].destination).exists()
-    assert ("state", "events/test.json") not in setup.s3.data
+    assert not primary_path.exists()
+    assert ("incoming", key) in setup.s3.data
+    assert ("archive", key) not in setup.s3.data
 
 
-def test_config_drift_and_changed_input_stop_ingestion(setup: Setup) -> None:
-    """Neither schema drift nor replacement of a processed boundary object is silently accepted."""
+def test_archive_collision_preserves_both_objects(setup: Setup) -> None:
+    """A distinct object at the archive key is never overwritten or acknowledged."""
     key = "events/sequence=1/a.ndjson"
     setup.add(key, setup.event)
-    service = Ingestion(setup.config, setup.s3)
-    service.run_once()
-    setup.add(key, {**setup.event, "id": "replacement"})
-    with pytest.raises(ValueError, match="object changed"):
-        service.run_once()
-    setup.config.tables["test.event"] = replace(setup.config.tables["test.event"], partition="day")
-    with pytest.raises(ValueError, match="explicit replay/reset"):
+    setup.s3.data["archive", key] = b"unrelated archive data"
+    original = setup.s3.data["incoming", key]
+    with pytest.raises(ValueError, match="Archive collision"):
         Ingestion(setup.config, setup.s3).run_once()
+    assert setup.s3.data["archive", key] == b"unrelated archive data"
+    assert setup.s3.data["incoming", key] == original
 
 
-def test_checkpoint_compare_and_swap(setup: Setup) -> None:
-    """A stale process must not overwrite another worker's progress."""
-    service = Ingestion(setup.config, setup.s3)
-    source = setup.config.sources[0]
-    state, etag = service.read_checkpoint(source)
-    service.save_checkpoint(source, state, etag)
-    with pytest.raises(ClientError, match="PreconditionFailed"):
-        service.save_checkpoint(source, state, etag)
-
-
-def test_shared_type_routes_to_one_table_and_replay(setup: Setup) -> None:
-    """Sources share the type's destination; an inclusive start key supports explicit rebuilds."""
+def test_shared_type_routes_to_one_table(setup: Setup, primary_path: Path) -> None:
+    """Sources share the type's destination, not their archive prefix."""
     config = replace(
         setup.config,
         sources=[
-            replace(setup.config.sources[0], start_at="sequence=2/new.ndjson"),
-            replace(setup.config.sources[0], name="second", prefix="second/"),
+            setup.config.sources[0],
+            replace(setup.config.sources[0], name="second", prefix="second/", archive="s3://archive/second/"),
         ],
     )
-    setup.add("events/sequence=1/old.ndjson", {**setup.event, "id": "old"})
-    setup.add("events/sequence=2/new.ndjson", setup.event)
+    setup.add("events/sequence=1/new.ndjson", setup.event)
     setup.add("second/sequence=1/new.ndjson", {**setup.event, "id": "second"})
     Ingestion(config, setup.s3).run_once()
-    assert set(target(setup).to_pyarrow_table()["id"].to_pylist()) == {"event-1", "second"}
+    assert set(target(primary_path).to_pyarrow_table()["id"].to_pylist()) == {"event-1", "second"}
+    assert set(setup.s3.data) == {
+        ("archive", "events/sequence=1/new.ndjson"),
+        ("archive", "second/sequence=1/new.ndjson"),
+    }
 
 
-def test_partial_multitable_write_retries_without_duplicates(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_partial_multitable_write_retries_without_duplicates(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, primary_path: Path
+) -> None:
     """A failure in the second table cannot acknowledge the object or duplicate its first table."""
     second = replace(
         setup.config.tables["test.event"],
@@ -151,31 +168,37 @@ def test_partial_multitable_write_retries_without_duplicates(setup: Setup, monke
     )
     writer = pipeline.write_rows
 
-    def fail_second(projection: Projection, rows: list[dict[str, Any]]) -> None:
+    def fail_second(
+        projection: Projection, rows: list[dict[str, Any]], profile: profiling.SourceProfile | None = None
+    ) -> None:
         if projection.event_type == "second.event":
             raise RuntimeError("Second table unavailable")
-        writer(projection, rows)
+        writer(projection, rows, profile)
 
     monkeypatch.setattr(pipeline, "write_rows", fail_second)
     with pytest.raises(RuntimeError, match="Second table unavailable"):
         Ingestion(setup.config, setup.s3).run_once()
-    assert target(setup).to_pyarrow_table().num_rows == 1
-    assert ("state", "events/test.json") not in setup.s3.data
+    assert target(primary_path).to_pyarrow_table().num_rows == 1
+    assert ("incoming", "events/sequence=1/a.ndjson") in setup.s3.data
+    assert ("archive", "events/sequence=1/a.ndjson") not in setup.s3.data
     monkeypatch.setattr(pipeline, "write_rows", writer)
     Ingestion(setup.config, setup.s3).run_once()
-    assert target(setup).to_pyarrow_table().num_rows == 1
-    assert DeltaTable(second.destination).to_pyarrow_table().num_rows == 1
+    assert target(primary_path).to_pyarrow_table().num_rows == 1
+    assert DeltaTable(delta_path(tmp_path, second.destination)).to_pyarrow_table().num_rows == 1
+    assert set(setup.s3.data) == {("archive", "events/sequence=1/a.ndjson")}
 
 
 def test_schema_change_cannot_silently_evolve_delta(setup: Setup) -> None:
-    """Resetting a checkpoint does not bypass the existing Delta table's schema contract."""
+    """Archive-based ingestion still enforces the existing Delta schema contract."""
     setup.add("events/sequence=1/a.ndjson", setup.event)
     Ingestion(setup.config, setup.s3).run_once()
-    del setup.s3.data["state", "events/test.json"]
+    key = "events/b.ndjson"
+    setup.add(key, {**setup.event, "id": "new"})
     setup.config.tables["test.event"] = replace(setup.config.tables["test.event"], partition="day")
     with pytest.raises(ValueError, match="Delta schema differs"):
         Ingestion(setup.config, setup.s3).run_once()
-    assert ("state", "events/test.json") not in setup.s3.data
+    assert ("incoming", key) in setup.s3.data
+    assert ("archive", key) not in setup.s3.data
 
 
 def test_s3_read_precondition_blocks_replaced_object(setup: Setup) -> None:
@@ -188,28 +211,86 @@ def test_s3_read_precondition_blocks_replaced_object(setup: Setup) -> None:
         list(pipeline.read_events(setup.s3, "incoming", key, old_etag))
 
 
-def test_paginated_listing_race_does_not_skip_lower_key(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The second pass recovers earlier keys missed during pagination and defers later keys."""
-    setup.add("events/sequence=02/a.ndjson", {**setup.event, "id": "early"})
-    setup.add("events/sequence=10/b.ndjson", setup.event)
-    setup.add("events/sequence=11/c.ndjson", {**setup.event, "id": "later"})
-    service = Ingestion(setup.config, setup.s3)
-    all_objects = service.objects(setup.config.sources[0])
-    # An early page missed 02; a later page observed 10. The second pass
-    # recovers 02 but leaves the newly visible 11 for the next poll.
-    listings = iter([[all_objects[1]], all_objects])
-    monkeypatch.setattr(service, "objects", lambda _: next(listings))
-    service.run_once()
-    assert set(target(setup).to_pyarrow_table()["id"].to_pylist()) == {"early", "event-1"}
-    assert json.loads(setup.s3.data["state", "events/test.json"])["last_key"] == "sequence=10/b.ndjson"
+def test_replacement_after_copy_is_not_deleted(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An object replaced between copy and delete remains in the incoming prefix."""
+    key = "events/a.ndjson"
+    setup.add(key, setup.event)
+    original = setup.s3.data["incoming", key]
+    copy = setup.s3.copy_object
+
+    def copy_and_replace(**kwargs: Any) -> None:
+        copy(**kwargs)
+        setup.add(key, {**setup.event, "id": "replacement"})
+
+    monkeypatch.setattr(setup.s3, "copy_object", copy_and_replace)
+    with pytest.raises(ClientError, match="PreconditionFailed"):
+        Ingestion(setup.config, setup.s3).run_once()
+    assert setup.s3.data["archive", key] == original
+    assert json.loads(setup.s3.data["incoming", key])["id"] == "replacement"
 
 
-def test_new_fields_block_writes_and_checkpoint(setup: Setup) -> None:
+def test_new_fields_block_writes_and_archive(setup: Setup, primary_path: Path) -> None:
     """Even a schema-valid extra field must block the object before any Delta write."""
     changed = deepcopy(setup.event)
     changed["data"]["trips"][0]["unexpected"] = 3
     setup.add("events/sequence=1/a.ndjson", setup.event, changed)
     with pytest.raises(ValueError, match="Undeclared fields"):
         Ingestion(setup.config, setup.s3).run_once()
-    assert not Path(setup.config.tables["test.event"].destination).exists()
-    assert ("state", "events/test.json") not in setup.s3.data
+    assert not primary_path.exists()
+    assert set(setup.s3.data) == {("incoming", "events/sequence=1/a.ndjson")}
+
+
+def test_profile_summarizes_source_work(setup: Setup, caplog: pytest.LogCaptureFixture) -> None:
+    """Report separate create/merge timings and reset counters for the next poll."""
+    setup.add("events/a.ndjson", setup.event, {"type": "unconfigured"})
+    setup.add("events/b.ndjson", {**setup.event, "id": "second"})
+    input_bytes = sum(len(data) for data in setup.s3.data.values())
+    service = Ingestion(setup.config, setup.s3)
+    service.run_once(profile=True)
+    service.run_once(profile=True)
+    service.run_once()
+
+    reports = [
+        json.loads(message.removeprefix("event_ingestion_profile "))
+        for message in caplog.messages
+        if message.startswith("event_ingestion_profile ")
+    ]
+    report, empty = reports
+    assert report["source"] == "test"
+    assert report["status"] == "complete"
+    assert report["objects_attempted"] == report["objects_archived"] == 2
+    assert report["input_bytes"] == input_bytes
+    assert report["events_read"] == 3
+    assert report["events_routed"] == 2
+    assert {stage: timing["calls"] for stage, timing in report["stages"].items()} == {
+        "s3_list": 3,
+        "read_decode_validate": 2,
+        "arrow_conversion": 2,
+        "delta_open": 2,
+        "delta_create": 1,
+        "delta_merge": 1,
+        "s3_archive_copy": 2,
+        "s3_input_delete": 2,
+    }
+    assert report["elapsed_ms"] >= sum(timing["total_ms"] for timing in report["stages"].values())
+    assert 0 < report["stages"]["delta_open"]["max_ms"] <= report["stages"]["delta_open"]["total_ms"]
+    assert empty["objects_attempted"] == empty["objects_archived"] == 0
+    assert set(empty["stages"]) == {"s3_list"}
+
+
+def test_profile_logs_partial_work_without_masking_error(setup: Setup, caplog: pytest.LogCaptureFixture) -> None:
+    """An archive failure still emits the timings collected so far."""
+    setup.add("events/a.ndjson", setup.event)
+    setup.s3.fail = "copy"
+    with pytest.raises(RuntimeError, match="Copy unavailable"):
+        Ingestion(setup.config, setup.s3).run_once(profile=True)
+    (report,) = [
+        json.loads(message.removeprefix("event_ingestion_profile "))
+        for message in caplog.messages
+        if message.startswith("event_ingestion_profile ")
+    ]
+    assert report["status"] == "incomplete"
+    assert report["objects_attempted"] == 1
+    assert report["objects_archived"] == 0
+    assert report["stages"]["s3_archive_copy"]["calls"] == 1
+    assert "s3_input_delete" not in report["stages"]

@@ -227,10 +227,8 @@ class SchemaBundle:
         self.directory = directory.resolve()
         self.documents: dict[Path, dict[str, Any]] = {}
         registry: Registry = Registry()
-        digest = hashlib.sha256()
         for path in sorted(self.directory.rglob("*.json")):
-            contents = path.read_bytes()
-            document = json.loads(contents)
+            document = json.loads(path.read_bytes())
             Draft202012Validator.check_schema(document)
             if document.get("$id", "").startswith("https://github.com/mbta/schemas/"):
                 normalize_mbta_root_refs(document)
@@ -239,10 +237,7 @@ class SchemaBundle:
             if "$id" in document:
                 registry = registry.with_resource(document["$id"], resource)
             self.documents[path] = document
-            digest.update(str(path.relative_to(self.directory)).encode())
-            digest.update(contents)
         self.registry = registry
-        self.digest = digest.hexdigest()
 
     def root(self, filename: str, event_type: str) -> tuple[ValueSchema, Draft202012Validator]:
         """Compile the complete event schema, specializing umbrella schemas by event type."""

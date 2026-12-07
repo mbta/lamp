@@ -26,8 +26,9 @@ class MemoryS3:
 
     def __init__(self) -> None:
         self.data: dict[tuple[str, str], bytes] = {}
-        self.checkpoint_failure = False
+        self.fail: str | None = None
         self.reads: list[str] = []
+        self.metadata: dict[tuple[str, str], dict[str, str]] = {}
 
     @staticmethod
     def etag(data: bytes) -> str:
@@ -44,19 +45,35 @@ class MemoryS3:
         self.reads.append(Key)
         return {"Body": Body(data), "ETag": self.etag(data)}
 
-    def put_object(self, **kwargs: Any) -> dict[str, str]:
-        """Use compare-and-swap to persist checkpoints."""
-        if self.checkpoint_failure:
-            raise RuntimeError("Checkpoint unavailable")
+    def copy_object(self, **kwargs: Any) -> None:
+        """Check the input revision and create the archive without overwriting."""
+        if self.fail == "copy":
+            raise RuntimeError("Copy unavailable")
         location = kwargs["Bucket"], kwargs["Key"]
-        body = kwargs["Body"]
-        current = self.data.get(location)
-        if kwargs.get("IfNoneMatch") == "*" and current is not None:
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        if "IfMatch" in kwargs and (current is None or kwargs["IfMatch"] != self.etag(current)):
-            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "PutObject")
-        self.data[location] = body
-        return {"ETag": self.etag(body)}
+        original = kwargs["CopySource"]
+        data = self.data[original["Bucket"], original["Key"]]
+        if kwargs["CopySourceIfMatch"] != self.etag(data) or (
+            kwargs.get("IfNoneMatch") == "*" and location in self.data
+        ):
+            raise ClientError(
+                {"Error": {"Code": "PreconditionFailed"}, "ResponseMetadata": {"HTTPStatusCode": 412}}, "CopyObject"
+            )
+        self.data[location] = data
+        self.metadata[location] = kwargs["Metadata"]
+
+    def head_object(self, Bucket: str, Key: str) -> dict[str, Any]:  # pylint: disable=invalid-name
+        """Read metadata for an archive object."""
+        if (Bucket, Key) not in self.data:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        return {"Metadata": self.metadata.get((Bucket, Key), {})}
+
+    def delete_object(self, Bucket: str, Key: str, IfMatch: str) -> None:  # pylint: disable=invalid-name
+        """Delete only the same revision that was read and copied."""
+        if self.fail == "delete":
+            raise RuntimeError("Delete unavailable")
+        if IfMatch != self.etag(self.data[Bucket, Key]):
+            raise ClientError({"Error": {"Code": "PreconditionFailed"}}, "DeleteObject")
+        del self.data[Bucket, Key]
 
     def get_paginator(self, _: str) -> "MemoryS3":
         """Use this fake as its own paginator."""
@@ -66,12 +83,12 @@ class MemoryS3:
         """One entry per page, in deliberately non-sorted order."""
         for (bucket, key), value in reversed(list(self.data.items())):
             if bucket == Bucket and key.startswith(Prefix):
-                yield {"Contents": [{"Key": key, "ETag": self.etag(value)}]}
+                yield {"Contents": [{"Key": key, "ETag": self.etag(value), "Size": len(value)}]}
 
 
 @dataclass
 class Setup:
-    """Local destinations with an S3-only input boundary."""
+    """Declarative S3 configuration and in-memory input/archive buckets."""
 
     config: Config
     s3: MemoryS3
@@ -140,19 +157,18 @@ def setup(tmp_path: Path) -> Setup:
     (schema_dir / "event.json").write_text(json.dumps(schema))
     table = TableConfig(
         schema="event.json",
-        destination=str(tmp_path / "delta"),
+        destination="s3://output/delta",
         partition="hour",
     )
     source = SourceConfig(
         name="test",
         bucket="incoming",
         prefix="events/",
+        archive="s3://archive/events/",
         types=["test.event"],
     )
     config = Config(
         schema_dir=schema_dir,
-        checkpoint_bucket="state",
-        checkpoint_prefix="events",
         sources=[source],
         tables={"test.event": table},
     )

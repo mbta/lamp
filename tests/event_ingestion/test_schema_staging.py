@@ -11,7 +11,7 @@ from .conftest import Setup
 
 
 def test_s3_schemas_match_local_bundle(setup: Setup, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Resolve staged references and retain the same checkpoint fingerprint regardless of origin."""
+    """Resolve nested references the same way regardless of schema origin."""
     staging_root = tmp_path / "staging"
     monkeypatch.setattr(schema_staging, "SCHEMA_STAGING_ROOT", staging_root)
     directory = Path(setup.config.schema_dir)
@@ -33,20 +33,11 @@ def test_s3_schemas_match_local_bundle(setup: Setup, monkeypatch: pytest.MonkeyP
 
     local_job = pipeline.Ingestion(setup.config, setup.s3)
     assert not setup.s3.reads
-    config = replace(
-        setup.config,
-        schema_dir="s3://schemas/releases/pinned",
-        sources=[replace(setup.config.sources[0], bucket=None, prefix="", path=str(tmp_path / "input"))],
-        checkpoint_bucket=None,
-        checkpoint_prefix="",
-        checkpoint_dir=str(tmp_path / "checkpoints"),
-    )
+    config = replace(setup.config, schema_dir="s3://schemas/releases/pinned")
     monkeypatch.setattr(pipeline, "get_s3_client", lambda: setup.s3)
     remote_job = pipeline.Ingestion(config)
     assert set(setup.s3.reads) == {"releases/pinned/event.json", "releases/pinned/nested/common.json"}
     assert remote_job.projections["test.event"].row(setup.event) == local_job.projections["test.event"].row(setup.event)
-    same_sources = replace(setup.config, schema_dir=config.schema_dir)
-    assert pipeline.Ingestion(same_sources, setup.s3).fingerprints == local_job.fingerprints
     assert not list(staging_root.iterdir())
 
 

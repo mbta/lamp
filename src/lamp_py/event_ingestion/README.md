@@ -1,195 +1,195 @@
 # CloudEvent ingestion
 
-This service reads immutable NDJSON objects delivered to S3 by Firehose, validates
+This service reads immutable NDJSON objects from S3, validates
 [RFC-19](https://github.com/mbta/technology-docs/blob/main/rfcs/accepted/0019-event-driven-architecture.md)
-events against a pinned local bundle from [mbta/schemas](https://github.com/mbta/schemas),
-projects configured columns, and writes Delta Lake tables using delta-rs (`deltalake`).
-It is independent of the existing GTFS/Glides ingestion pipeline and does not replace it.
+events against [mbta/schemas](https://github.com/mbta/schemas/tree/main/schemas),
+and stores each complete event as one Delta Lake row using delta-rs (`deltalake`).
+It is independent of the existing GTFS/Glides ingestion pipeline.
 
-## Running
+## Configuration and running
 
-Provision a configuration JSON file and a copy of the upstream `schemas/` directory
-from an explicitly selected commit. Keep all referenced schema files together;
-`schema_dir` is resolved relative to the configuration file. The service never
-downloads schemas or follows event-provided `dataschema` URLs. The schema bundle's
-content hash is recorded with checkpoints.
+Set `schema_dir` to the source of the upstream `schemas/` directory from a pinned
+repository revision. For ECS, use an immutable S3 prefix such as
+`s3://schema-bucket/releases/<commit>/schemas/`. For local testing, use a local
+directory such as `./schemas` (relative to the config file). At startup, the service
+stages JSON files under `/tmp/lamp-event-ingestion-schemas`, preserves their relative
+paths, and removes that run's snapshot after loading and compiling the schemas
+in memory. Schemas are not refreshed during a run. S3 staging requires
+`s3:ListBucket` and `s3:GetObject` access to the schema source.
+
+There is no separate ingestion schema, column mapping, or output-type override.
+The service does not fetch external `$ref` or event-provided `dataschema` URLs.
+Existing Delta tables must match the configured schema and partitioning.
 
 ```sh
 poetry run event_ingestion --config /path/to/config.json --once
 poetry run event_ingestion --config /path/to/config.json
 ```
 
-The first command consumes through the current discovery ceiling and exits.
-The second polls every
-`poll_seconds` (default 60) until stopped. The existing LAMP Docker image includes
-this entry point; mount the configuration and schema directory into the container
-and use the same command. SIGTERM is checked between objects and during polling waits.
+The first command makes one pass over the incoming prefixes and exits.
+The second polls every `poll_seconds` (default 60). SIGTERM is checked between
+objects and during polling waits. The existing LAMP Docker image contains this
+entry point; provide the configuration file to the container.
 
-[`example.json`](example.json) illustrates Glides editor-change projection, not an
-enabled production source. Replace its bucket/destination placeholders and key
-pattern with the actual Firehose delivery contract. No AWS infrastructure, source
-streams, or production table definitions are provisioned by this draft.
+[`example.json`](example.json) illustrates RailDS ingestion. Replace the placeholder
+buckets and prefixes with the actual input, archive, and output locations. This draft
+does not provision AWS resources or enable a production source.
 
-Use the AWS credential chain (including ECS task roles), not credentials in the
-configuration. Grant input `ListBucket`/`GetObject`, checkpoint `GetObject`/`PutObject`,
-and the S3 permissions needed by Delta reads, merges, and transaction-log writes.
-Enable encryption and the necessary KMS permissions for private data. Input objects
-are never moved or deleted. Checkpoints must live outside input prefixes and Delta
-table directories. All tables should be private unless their contents are approved
-for publication; the example deliberately omits user email addresses.
+Each entry in `tables` is keyed by the complete event `type` and specifies:
 
-## Sources and ordering
-
-Each source defines `name`, `bucket`, `prefix`, `key_pattern`, `cursor_type`, and
-`types`. Patterns match the **whole key relative to the prefix**, and must contain
-a named `(?P<cursor>...)` capture. Nonmatching objects under the prefix are errors,
-except S3 directory markers. Use a dedicated input prefix.
-
-The input can use any Hive partition layout. For example,
-`cloudevents/glides/sent_at=2026-11-20T15:00:00Z/batch.ndjson.gz` matches the example.
-A cursor can represent event time, send time, or a sequence number. Configure:
-
-| `cursor_type` | Comparison |
+| Field | Meaning |
 | --- | --- |
-| `integer` | Numeric, not lexicographic (`2` precedes `10`) |
-| `timestamp` | Timezone-aware ISO timestamp, normalized to UTC |
-| `string` | Lexicographic, suitable for consistently formatted composite/date keys |
+| `schema` | Repository schema filename, relative to `schema_dir` |
+| `destination` | S3 Delta URI with a dedicated table prefix |
+| `event_time` | Event JSON Pointer used for partitioning; defaults to `/time` |
+| `partition` | `day` (default) or `hour`, using UTC event time |
 
-The cursor orders **object discovery**, independently of output event-time
-partitions. An optional string `start_at` sets an inclusive lower bound on a fresh
-checkpoint. It must use the cursor's format.
+Multiple sources select from the same type-to-table definitions, so one event
+type has one destination. Different types cannot share a destination.
 
-**Source contract:** once an object with cursor C is visible, no new object with
-cursor less than C may subsequently become visible. Equal values are allowed:
-the service keeps the current boundary open and remembers all processed key/ETag
-pairs there. Once it advances, lower cursors are skipped. Producer ordering alone
-does not guarantee this with Firehose buffering or retries; verify the contract
-at S3 delivery. This draft does not discover contract violations below the
-checkpoint or use S3 modification time as an implicit cursor.
+### Profiling a run
 
-Each poll first discovers a cursor ceiling, then lists again and processes up to
-that ceiling. S3 pagination is not an atomic snapshot: the second pass catches
-lower-cursor arrivals missed by earlier pages of the first pass, without requiring
-clock synchronization or an ingestion-time delay. Higher cursors wait until the
-next poll. Both passes paginate the source prefix and sort matching keys. Source
-objects must be immutable, including across retries. A changed object at the active
-boundary fails ingestion; historical replacements below the cursor are not checked.
-
-## Tables, validation and projections
-
-The top-level `tables` dictionary is keyed by the full CloudEvent `type`. Sources
-select from these definitions, so events of one type always share a destination.
-Different types cannot share a destination. Unknown/unselected types are counted
-and ignored, as required by RFC-19.
-
-Each table supplies:
-
-* `schema`: relative path to its upstream event schema in `schema_dir`.
-* `destination`: Delta table URI (S3 in production; a local path works for tests).
-* `columns`: output names mapped to JSON Pointers, with optional context and type.
-* `expand`: optional ordered list of nested array expansions.
-* `event_time`: JSON Pointer from the original event, default `/time`.
-* `partition`: `day` (default) or `hour`, always using UTC event time.
-
-CloudEvents must have `specversion: "1.0"` and nonempty `source` and `id`. Full event
-schemas are validated with JSON Schema Draft 2020-12, including format checks and
-local `$ref` resolution. Missing, null, invalid, or unzoned partition times fail;
-there is no fallback to processing time.
-
-Projection is compiled before S3 processing. Supported schema-derived types include
-boolean, integer (int64), number (float64), string, date, UTC timestamp, homogeneous
-arrays, and explicitly structured objects. References and `allOf` are resolved.
-Nullable types are supported. Unions whose output structure/type is ambiguous,
-recursive structures, untyped fields, and undeclared paths require explicit
-`output_type` overrides. Typed scalar enum constraints do not require overrides.
-Output columns/struct fields are nullable to accommodate optional input fields and
-parent-preserving expansions; schema-required inputs are still validated.
-
-Overrides are `string`, `bool`, `int16`, `int32`, `int64`, `float32`, `float64`,
-`date`, `timestamp`, `{"list": TYPE}`, or `{"struct": {"field": TYPE}}`.
-Overrides replace output typing, **not input validation**. Conversions are strict:
-no automatic numeric-string parsing, object stringification, or fractional integer
-truncation. Optional missing values become null. Values outside the chosen numeric
-range fail. This is a type override facility, not a general transformation language.
-
-Additional unmapped input fields allowed by the upstream schema are ignored.
-No output types or columns are inferred from event data. This implements the
-agreed "no inferred output types" policy, not blanket rejection of every unknown
-input property. Schema or configuration changes invalidate existing checkpoints
-rather than silently evolving tables.
-
-## Nested arrays
-
-Mappings use RFC 6901 JSON Pointers (`/data/id`, `~1` for `/`, `~0` for `~`).
-`from` defaults to `event`; `path: ""` selects the entire context, including a scalar
-array element. Arrays are never traversed implicitly by a column path.
-
-```json
-{
-  "expand": [
-    {"from": "event", "path": "/data/trips", "as": "trip"},
-    {"from": "trip", "path": "/stops", "as": "stop", "preserve_parent": true}
-  ],
-  "columns": {
-    "event_id": {"path": "/id"},
-    "trip_id": {"from": "trip", "path": "/id"},
-    "stop_id": {"from": "stop", "path": "/id"}
-  }
-}
+```sh
+poetry run event_ingestion --config /path/to/config.json --once --profile
 ```
 
-This produces one row per stop, repeating trip/event fields. Missing, null, or
-empty optional lists produce zero rows by default. `preserve_parent: true` emits a
-null child context instead. Input validation still rejects missing/null lists when
-the schema forbids them. Expansions must form a single nested chain; sibling-list
-Cartesian products and positional zips are intentionally unsupported. Unexpanded
-arrays remain typed list columns. Struct projections keep declared fields only.
+Look for `event_ingestion_profile` JSON summaries (one per source per poll).
+Each reports elapsed wall time, attempted and archived object counts, listed
+bytes for attempted inputs, and event counts for objects that finished
+validation. Compare `total_ms` to find where most time went, and divide by
+`calls` for the mean; `max_ms` shows the slowest invocation. The listing times
+cover page iteration (including the final exhaustion check), not work between
+pages. `read_decode_validate` includes the S3 download, decompression, parsing
+and schema validation. Arrow conversion, Delta open/create/MERGE, archive
+copy and source delete are timed separately. Startup and polling sleeps are
+not included. A failed poll also reports partial timings.
 
-## Delta writes, failure and replay
+Profiling is not a dry run: it still writes to Delta and archives processed
+inputs. Use a fresh input sample to compare runs, since archived files are
+no longer in the incoming prefix.
 
-The service adds `lamp_row_id`, `lamp_event_date`, and (for hourly partitioning)
-`lamp_event_hour`. These names are reserved. Delta uses Hive-style partition
-directories and Parquet data files; consumers must read the **Delta table**, not
-glob its Parquet files, because merges leave obsolete files until vacuum.
+## Repository schema is the table contract
 
-`lamp_row_id` hashes the CloudEvent `(source, id)` plus expansion indices. Repeated
-deliveries must preserve the event payload and array order. Duplicate rows within a
-batch are collapsed; subsequent batches use insert-only MERGE. This is an immutable
-event log, not CDC/entity-state reconstruction. Existing event identities are not
-updated, and conflicting payloads across different objects are not reconciled.
+All schema-defined top-level event fields become columns with their original
+names. Nested objects become structs and arrays become typed lists. There is
+exactly one row per supported event, even when its lists are empty. No fields are
+flattened, renamed, dropped, or unrolled.
 
-The service validates an object's events before writing its destination tables,
-then saves a per-source S3 checkpoint only after all writes succeed. Retrying after
-a crash or partial multi-table write does not duplicate rows. Objects containing
-only unknown types or zero-row expansions still advance the checkpoint.
+The service validates JSON Schema Draft 2020-12 constraints and formats, then
+rejects undeclared fields recursively, including inside array elements and fields
+that will be JSON-encoded. This stricter check applies even when the upstream schema
+omits `additionalProperties: false`. CloudEvent extension fields must therefore
+be declared by the selected schema. Unknown event types are counted and ignored;
+unknown fields in a supported event stop ingestion without acknowledging the input.
 
-Validation, conversion, S3, and Delta errors fail the run and leave the failed
-object unacknowledged. Later objects are not processed. Errors are logged through
-LAMP's process logger; validation messages omit event payloads. Successfully
-committed earlier objects/tables remain committed. There is no cross-table atomic
-transaction or automatic quarantine.
+`$ref`, `allOf`, `oneOf`, and `anyOf` are resolved to derive a static table shape.
+An umbrella schema such as `com.mbta.railds.json` is specialized using its event
+`type` discriminator. This is important because the RailDS per-type files describe
+the **data payload**, whereas its umbrella describes the complete CloudEvent.
+Use the umbrella filename rather than treating a payload schema as an event schema.
 
-Run **one worker** for this configuration/destination set. Conditional S3 checkpoint
-writes detect stale workers but do not constitute a distributed lock around Delta
-writes. Do not run replay/reset concurrently with ingestion.
+Some upstream MBTA schemas use `file.json#/` to mean a document root. This is not
+standard JSON Pointer root syntax (`file.json#`). The loader logs and normalizes
+that legacy spelling in memory for MBTA schema documents only; the upstream files
+are not modified and fingerprints use their original contents.
 
-For replay, stop the service, explicitly remove the affected output range using
-Delta operations (or rebuild into new empty destinations), reset the affected
-source checkpoint objects, set their inclusive `start_at`, and restart. Preserve
-enough input to reconstruct every removed output row, including all sources that
-share a table. Cursor ranges and event-time partitions need not align: a full
-rebuild is safest when this relationship is unknown. A changed schema/mapping
-requires compatible table migration or a rebuild as well as checkpoint reset.
-This service never truncates tables or deletes checkpoints automatically.
+Primitive schema types map to Boolean, int64, float64, string, date, and UTC
+microsecond timestamp columns. `const` and `enum` values also supply explicit
+schema types. Optional fields are nullable; missing required fields still fail
+validation. Schemas without explicit types fail at startup rather than inferring
+types from incoming data. Recursive, conditional, pattern-property and tuple-array
+schemas are not supported in this draft and fail explicitly.
 
-## Draft limits
+### Mixed-type fields
 
-Input decoding is streamed, but one object's expanded rows are held in memory.
-The service processes sources/objects sequentially and lists historical keys each
-poll. This is intended for modest volumes, not million-event streaming workloads.
-Compaction, retention/vacuum, monitoring alarms, and infrastructure deployment are
-separate operational work. Initial production source definitions and the validated
-S3 ordering/partition contract are still needed before deployment.
+Delta cannot represent a scalar union such as RailDS
+`data.variable_states[].value`, which allows a number, string, boolean, or null.
+**Only that field** is stored as a JSON-encoded string. Examples:
+
+| Input value | Stored string contents |
+| --- | --- |
+| `12.5` | `12.5` |
+| `"12.5"` | `"12.5"` (including JSON quotes) |
+| `true` | `true` |
+| `"true"` | `"true"` (including JSON quotes) |
+| `null` or missing optional field | SQL null |
+
+Consumers can decode these strings to recover the original JSON type. Other
+fields remain typed; the surrounding event, struct, and list are not serialized.
+Nullable single-type fields stay typed. Numeric integer/number unions use float64.
+Object/scalar and list/scalar unions use the same field-local JSON encoding while
+still checking nested declared fields. Empty object schemas use JSON strings
+because Delta cannot store an empty struct; undeclared members are still rejected.
+
+The service adds reserved `lamp_row_id`, `lamp_event_date`, and (for hourly
+partitioning) `lamp_event_hour` columns. Schema fields with a top-level `lamp_`
+prefix, case-insensitive duplicate names, or unsupported Delta field names fail.
+Event partition time must be non-null and explicitly zoned; there is no fallback
+to ingestion time.
+
+## S3 discovery and archiving
+
+Each source defines `name`, incoming `bucket` and `prefix`, an `archive` S3 URI,
+and an allowlist of `types`. The input prefix must end in `/`. Input, archive,
+schema (when on S3), and table prefixes must not overlap. The archive can be in
+the same bucket or a different bucket; each object keeps its input-relative key.
+
+Publish complete, immutable objects under unique keys. Keys need not be
+monotonic or contain timestamps. Every poll streams the incoming listing page
+by page, skipping only zero-byte S3 directory markers. An arrival missed during
+pagination is eligible on the next poll. The incoming prefix is the work queue;
+the service does not maintain a cursor or list archived objects.
+
+NDJSON lines may contain a single CloudEvent or an RFC-19 array of CloudEvents.
+Both plain files and `.gz` are supported. Test with dedicated S3 prefixes and
+disposable inputs; a successful run removes them from the incoming prefix.
+The schema bundle can still be local.
+
+## Retry, replay and operations
+
+`lamp_row_id` hashes `(source, id)`. Repeated deliveries must preserve the payload.
+Rows are deduplicated within a batch and written using insert-only Delta MERGE.
+This is an immutable event log, not CDC/entity-state reconstruction; conflicting
+payloads across separate input objects are not reconciled.
+
+The entire input object is parsed and its allowed events validated before its
+first table write. After all Delta writes succeed, the service conditionally
+copies the input to the archive and then deletes the incoming object only if its
+ETag still matches. Archive copies preserve the event bytes, not original
+metadata: the service records an input revision marker to recognize a completed
+copy on retry. It never overwrites an unrelated archive object. Unknown-type-only
+objects are also archived.
+
+S3 and Delta do not share a transaction. If a table write, copy, or delete fails,
+the poll stops; pending objects remain retryable and Delta MERGE skips rows
+already committed. A copy can be visible in both prefixes until deletion
+succeeds. Run one worker per destination/configuration set; conditional S3
+requests are not a lock around Delta writes. Keep the archive prefix reserved
+for this service so that other writers cannot invalidate its retry checks.
+
+For replay, stop the normal job and copy the required archived objects into a
+dedicated replay input prefix with a separate archive prefix. Use Delta
+operations to remove affected rows or rebuild into empty destinations before
+replay. Reconstruct every removed row, including all sources sharing a table;
+object keys need not align with event-time partitions. Schema changes require a
+deliberate migration or rebuild. When migrating from the checkpoint-based draft,
+remove checkpoint settings and `start_at` from the configuration. Files still
+in the incoming prefix are reprocessed and archived; existing event IDs in
+compatible Delta tables are not inserted again.
+
+Delta readers must read the transaction log rather than glob Parquet files, since
+merges leave obsolete files until vacuum. Compaction, retention, monitoring,
+infrastructure deployment and concrete production sources remain operational work.
+S3 decoding and listing are streamed, but one object's rows are held in memory.
+The archive uses S3 `CopyObject`, which supports objects up to 5 GB.
+
+Use AWS credential chains/task roles, not credentials in configuration. Grant
+input `s3:ListBucket`, `s3:GetObject`, and `s3:DeleteObject`; archive
+`s3:PutObject` and `s3:GetObject` (for metadata checks); and Delta read/write
+permissions, with appropriate KMS access. With S3 versioning, deleting the
+incoming key creates a delete marker; manage older versions with bucket
+lifecycle rules. Keep destinations private and encrypted: retaining the
+complete schema includes any declared PII, with no field-selection/redaction layer.
 
 ```sh
 poetry run pytest tests/event_ingestion

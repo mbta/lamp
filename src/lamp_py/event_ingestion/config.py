@@ -8,6 +8,14 @@ import re
 from typing import Literal
 
 
+def s3_location(uri: str) -> tuple[str, str]:
+    """Split an S3 URI that names a dedicated prefix, not an entire bucket."""
+    bucket, _, prefix = uri.removeprefix("s3://").partition("/")
+    if not uri.startswith("s3://") or not bucket or not prefix.strip("/"):
+        raise ValueError(f"Expected an S3 bucket and prefix: {uri}")
+    return bucket, prefix.rstrip("/") + "/"
+
+
 def timestamp(value: str) -> datetime:
     """Parse an explicitly zoned timestamp and normalize to UTC."""
     result = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -35,8 +43,9 @@ class TableConfig:
     partition: Literal["day", "hour"] = "day"
 
     def __post_init__(self) -> None:
-        if not self.schema or not self.destination:
-            raise ValueError("A table needs a schema file and a nonempty destination")
+        if not self.schema:
+            raise ValueError("A table needs a schema file")
+        s3_location(self.destination)
         if self.partition not in ("day", "hour"):
             raise ValueError("A table needs day/hour partitioning")
         pointer_parts(self.event_time)
@@ -44,20 +53,18 @@ class TableConfig:
 
 @dataclass(frozen=True)
 class SourceConfig:
-    """Immutable S3 objects or local files ordered by their source-relative paths."""
+    """An incoming S3 prefix and its archive for immutable event objects."""
 
     name: str
     types: list[str]
-    bucket: str | None = None
-    prefix: str = ""
-    path: str | None = None
-    start_at: str | None = None
+    bucket: str
+    prefix: str
+    archive: str
 
     def __post_init__(self) -> None:
-        if (bool(self.bucket) == bool(self.path)) or (self.path and self.prefix):
-            raise ValueError(
-                f"Specify either bucket/prefix or a local path ({self.bucket}, {self.path}, {self.prefix})"
-            )
+        if not self.bucket or "/" in self.bucket or not self.prefix.strip("/") or not self.prefix.endswith("/"):
+            raise ValueError("An input needs an S3 bucket and a dedicated prefix ending in '/'")
+        s3_location(self.archive)
         if not re.fullmatch(r"[A-Za-z0-9_-]+", self.name):
             raise ValueError("Source names must be nonempty letters, digits, underscores or hyphens")
         if not self.types:
@@ -71,26 +78,25 @@ class Config:
     schema_dir: Path | str
     sources: list[SourceConfig]
     tables: dict[str, TableConfig]
-    checkpoint_bucket: str | None = None
-    checkpoint_prefix: str = ""
-    checkpoint_dir: str | None = None
     poll_seconds: int = 60
 
     def __post_init__(self) -> None:
-        if bool(self.checkpoint_bucket) == bool(self.checkpoint_dir) or (
-            self.checkpoint_dir and self.checkpoint_prefix
-        ):
-            raise ValueError("Specify either checkpoint_bucket/prefix or checkpoint_dir")
         if self.poll_seconds <= 0 or not self.sources or not self.tables:
             raise ValueError("Configure sources, tables and a positive poll interval")
         if len({source.name for source in self.sources}) != len(self.sources):
             raise ValueError("Source names must be unique")
-        destinations = [table.destination.rstrip("/") for table in self.tables.values()]
-        if len(set(destinations)) != len(destinations):
-            raise ValueError("Different event types must have different Delta destinations")
+        locations = [s3_location(table.destination) for table in self.tables.values()]
         for source in self.sources:
             if set(source.types) - self.tables.keys():
                 raise ValueError(f"Source {source.name} references an unconfigured event type")
+            locations.extend([(source.bucket, source.prefix), s3_location(source.archive)])
+        if str(self.schema_dir).startswith("s3://"):
+            locations.append(s3_location(str(self.schema_dir)))
+        # Reject nested prefixes too: an archive or table must never become input.
+        ordered = sorted(locations)
+        for (bucket, prefix), (next_bucket, next_prefix) in zip(ordered, ordered[1:]):
+            if bucket == next_bucket and next_prefix.startswith(prefix):
+                raise ValueError(f"Overlapping ingestion prefixes: s3://{bucket}/{prefix} and {next_prefix}")
 
 
 def load_config(path: Path) -> Config:
@@ -98,16 +104,8 @@ def load_config(path: Path) -> Config:
     raw = json.loads(path.read_text())
     tables = {}
     for event_type, definition in raw.pop("tables").items():
-        if not definition["destination"].startswith("s3://"):
-            definition["destination"] = str((path.parent / definition["destination"]).resolve())
         tables[event_type] = TableConfig(**definition)
-    sources = []
-    for source in raw.pop("sources"):
-        if source.get("path"):
-            source["path"] = str((path.parent / source["path"]).resolve())
-        sources.append(SourceConfig(**source))
-    if raw.get("checkpoint_dir"):
-        raw["checkpoint_dir"] = str((path.parent / raw["checkpoint_dir"]).resolve())
+    sources = [SourceConfig(**source) for source in raw.pop("sources")]
     schema_source = raw.pop("schema_dir")
     schema_dir = schema_source if schema_source.startswith("s3://") else (path.parent / schema_source).resolve()
     return Config(schema_dir=schema_dir, tables=tables, sources=sources, **raw)

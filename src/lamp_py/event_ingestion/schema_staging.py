@@ -6,15 +6,14 @@ import shutil
 from tempfile import TemporaryDirectory
 from typing import Any, Iterator
 
+from lamp_py.event_ingestion.config import s3_location
+
 SCHEMA_STAGING_ROOT = Path("/tmp/lamp-event-ingestion-schemas")
 
 
 def copy_s3_schemas(source: str, directory: Path, client: Any) -> None:
     """Preserve relative paths without permitting S3 keys to escape the staging directory."""
-    bucket, _, prefix = source.removeprefix("s3://").partition("/")
-    if not bucket or not prefix.strip("/"):
-        raise ValueError("S3 schema_dir must specify a bucket and directory prefix")
-    prefix = prefix.rstrip("/") + "/"
+    bucket, prefix = s3_location(source)
     paginator = client.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):

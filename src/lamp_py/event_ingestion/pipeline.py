@@ -1,11 +1,9 @@
-"""S3 or local RFC-19 ingestion with monotonic discovery and retry-safe Delta writes."""
+"""Ingest RFC-19 events from S3 into Delta and archive completed objects."""
 
 import argparse
 from contextlib import closing
-from dataclasses import asdict
 import gzip
 import hashlib
-from io import BytesIO
 import json
 import logging
 import os
@@ -21,45 +19,54 @@ import pyarrow as pa
 
 from lamp_py.aws.ecs import check_for_sigterm, handle_ecs_sigterm
 from lamp_py.aws.s3 import get_s3_client
-from lamp_py.event_ingestion.config import Config, SourceConfig, load_config
-from lamp_py.event_ingestion import local
+from lamp_py.event_ingestion.config import Config, SourceConfig, load_config, s3_location
+from lamp_py.event_ingestion.profiling import SourceProfile, measure
 from lamp_py.event_ingestion.projection import Projection, SchemaBundle
 from lamp_py.event_ingestion.schema_staging import staged_schemas
 from lamp_py.runtime_utils.process_logger import ProcessLogger
 
 
-def write_rows(projection: Projection, rows: list[dict[str, Any]]) -> None:
+def write_rows(projection: Projection, rows: list[dict[str, Any]], profile: SourceProfile | None = None) -> None:
     """Insert previously unseen event identities without schema evolution."""
     if not rows:
         return
-    data = projection.table(rows)
+
+    with measure(profile, "arrow_conversion"):
+        data = projection.table(rows)
     destination = projection.config.destination
+
     try:
-        target = DeltaTable(destination)
+        with measure(profile, "delta_open"):
+            target = DeltaTable(destination)
     except TableNotFoundError:
-        write_deltalake(
-            destination,
-            data,
-            mode="error",
-            partition_by=projection.partition_columns,
-            writer_properties=WriterProperties(compression="ZSTD"),
-        )
+        with measure(profile, "delta_create"):
+            write_deltalake(
+                destination,
+                data,
+                mode="error",
+                partition_by=projection.partition_columns,
+                writer_properties=WriterProperties(compression="ZSTD"),
+            )
         return
+
     if not pa.schema(target.schema().to_arrow()).equals(data.schema):
         raise ValueError(f"Delta schema differs from configured projection for {projection.event_type}")
+
     if target.metadata().partition_columns != projection.partition_columns:
         raise ValueError(f"Delta partitioning differs from configuration for {projection.event_type}")
-    (
-        target.merge(
-            data,
-            predicate="target.lamp_row_id = incoming.lamp_row_id",
-            source_alias="incoming",
-            target_alias="target",
-            writer_properties=WriterProperties(compression="ZSTD"),
+
+    with measure(profile, "delta_merge"):
+        (
+            target.merge(
+                data,
+                predicate="target.lamp_row_id = incoming.lamp_row_id",
+                source_alias="incoming",
+                target_alias="target",
+                writer_properties=WriterProperties(compression="ZSTD"),
+            )
+            .when_not_matched_insert_all()
+            .execute()
         )
-        .when_not_matched_insert_all()
-        .execute()
-    )
 
 
 def reject_constant(_: str) -> None:
@@ -67,22 +74,15 @@ def reject_constant(_: str) -> None:
     raise ValueError("Non-finite JSON number")
 
 
-def read_events(client: Any, bucket: str | None, key: str, etag: str) -> Iterator[dict[str, Any]]:
+def read_events(client: Any, bucket: str, key: str, etag: str) -> Iterator[dict[str, Any]]:
     """Stream NDJSON objects or CloudEvent arrays, optionally gzip-compressed."""
-    if bucket:
-        response = client.get_object(Bucket=bucket, Key=key, IfMatch=etag)
-        body = response["Body"]
-        location = f"s3://{bucket}/{key}"
-    else:
-        data = Path(key).read_bytes()
-        if local.digest(data) != etag:
-            raise ValueError(f"Local input file changed since discovery: {key}")
-        body = BytesIO(data)
-        location = key
+    response = client.get_object(Bucket=bucket, Key=key, IfMatch=etag)
+    body = response["Body"]
+    location = f"s3://{bucket}/{key}"
     with closing(body):
         stream = gzip.GzipFile(fileobj=body) if key.endswith(".gz") else body
         try:
-            lines = body.iter_lines() if bucket and not key.endswith(".gz") else stream
+            lines = stream if key.endswith(".gz") else body.iter_lines()
             for line_number, line in enumerate(lines, start=1):
                 if not line.strip():
                     continue
@@ -100,163 +100,111 @@ def read_events(client: Any, bucket: str | None, key: str, etag: str) -> Iterato
                 stream.close()
 
 
+def archive_object(
+    client: Any, source: SourceConfig, key: str, etag: str, profile: SourceProfile | None = None
+) -> None:
+    """Create the archive without overwriting an unrelated object, then remove the input."""
+    bucket, prefix = s3_location(source.archive)
+    archive_key = prefix + key[len(source.prefix) :]
+    revision = hashlib.sha256(json.dumps([source.bucket, key, etag]).encode()).hexdigest()
+    with measure(profile, "s3_archive_copy"):
+        try:
+            client.copy_object(
+                Bucket=bucket,
+                Key=archive_key,
+                CopySource={"Bucket": source.bucket, "Key": key},
+                CopySourceIfMatch=etag,
+                IfNoneMatch="*",
+                MetadataDirective="REPLACE",
+                Metadata={"lamp-source-revision": revision},
+            )
+        except ClientError as error:
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                raise
+            # A previous attempt may have copied successfully before failing to delete.
+            existing = client.head_object(Bucket=bucket, Key=archive_key)
+            if existing.get("Metadata", {}).get("lamp-source-revision") != revision:
+                raise ValueError(f"Archive collision at s3://{bucket}/{archive_key}") from error
+    with measure(profile, "s3_input_delete"):
+        client.delete_object(Bucket=source.bucket, Key=key, IfMatch=etag)
+
+
 class Ingestion:
-    """Run serial ingestion; checkpoint only after every table in an object succeeds."""
+    """Run serial ingestion; archive an object only after all its Delta writes succeed."""
 
     def __init__(self, config: Config, client: Any = None) -> None:
         self.config = config
-        self.client = client
-        if self.client is None and (
-            str(config.schema_dir).startswith("s3://")
-            or config.checkpoint_bucket
-            or any(source.bucket for source in config.sources)
-        ):
-            self.client = get_s3_client()
+        self.client = get_s3_client() if client is None else client
         with staged_schemas(config.schema_dir, self.client) as schema_dir:
             bundle = SchemaBundle(schema_dir)
             self.projections = {
                 event_type: Projection(event_type, table, bundle) for event_type, table in config.tables.items()
             }
-        self.fingerprints = {
-            source.name: hashlib.sha256(
-                json.dumps(
-                    {
-                        "layout": "full-event-v1",
-                        "ordering": "relative-key-v1",
-                        "source": asdict(source),
-                        "tables": {name: asdict(config.tables[name]) for name in source.types},
-                        "schemas": bundle.digest,
-                    },
-                    sort_keys=True,
-                ).encode()
-            ).hexdigest()
-            for source in config.sources
-        }
 
-    def checkpoint_key(self, source: SourceConfig) -> str:
-        """Return a source-specific checkpoint object outside the input prefix."""
-        if self.config.checkpoint_dir:
-            return str(Path(self.config.checkpoint_dir) / f"{source.name}.json")
-        return f"{self.config.checkpoint_prefix.rstrip('/')}/{source.name}.json"
-
-    def checkpoint_content(self, source: SourceConfig) -> tuple[bytes, str] | None:
-        """Read a local or S3 checkpoint, distinguishing absence from access errors."""
-        if self.config.checkpoint_dir:
-            return local.read_checkpoint(Path(self.checkpoint_key(source)))
-        try:
-            response = self.client.get_object(Bucket=self.config.checkpoint_bucket, Key=self.checkpoint_key(source))
-        except ClientError as error:
-            if error.response["Error"]["Code"] not in ("NoSuchKey", "404"):
-                raise
-            return None
-        with closing(response["Body"]) as body:
-            return body.read(), response["ETag"]
-
-    def read_checkpoint(self, source: SourceConfig) -> tuple[dict[str, Any], str | None]:
-        """Only a missing checkpoint starts fresh; access/corruption errors stop ingestion."""
-        content = self.checkpoint_content(source)
-        if content is None:
-            return {"fingerprint": self.fingerprints[source.name], "last_key": None, "last_etag": None}, None
-        data, etag = content
-        state = json.loads(data)
-        if state["fingerprint"] != self.fingerprints[source.name]:
-            raise ValueError(f"Configuration/schema changed for {source.name}; an explicit replay/reset is required")
-        if not (
-            (state["last_key"] is None and state["last_etag"] is None)
-            or (isinstance(state["last_key"], str) and isinstance(state["last_etag"], str))
-        ):
-            raise ValueError(f"Invalid checkpoint for {source.name}")
-        return state, etag
-
-    def save_checkpoint(self, source: SourceConfig, state: dict[str, Any], etag: str | None) -> str:
-        """Conditionally persist progress to detect concurrent workers/reset attempts."""
-        if self.config.checkpoint_dir:
-            return local.save_checkpoint(
-                Path(self.checkpoint_key(source)), json.dumps(state, sort_keys=True).encode(), etag
-            )
-        condition = {"IfNoneMatch": "*"} if etag is None else {"IfMatch": etag}
-        response = self.client.put_object(
-            Bucket=self.config.checkpoint_bucket,
-            Key=self.checkpoint_key(source),
-            Body=json.dumps(state, sort_keys=True).encode(),
-            ContentType="application/json",
-            **condition,
-        )
-        return response["ETag"]
-
-    def input_files(self, source: SourceConfig) -> Iterator[tuple[str, str, str]]:
-        """List relative names, read locations and content identities from either storage backend."""
-        if source.path:
-            root = Path(source.path)
-            if root.is_file():
-                yield root.name, str(root), local.digest(root.read_bytes())
-            elif root.is_dir():
-                for path in root.rglob("*"):
-                    if path.is_file():
-                        yield path.relative_to(root).as_posix(), str(path), local.digest(path.read_bytes())
-            else:
-                raise FileNotFoundError(f"Local input path does not exist: {root}")
-            return
+    def input_files(self, source: SourceConfig, profile: SourceProfile | None = None) -> Iterator[tuple[str, str, int]]:
+        """Yield incoming objects page by page without retaining or sorting the listing."""
         paginator = self.client.get_paginator("list_objects_v2")
-        for page in paginator.paginate(Bucket=source.bucket, Prefix=source.prefix):
+        pages = iter(paginator.paginate(Bucket=source.bucket, Prefix=source.prefix))
+        while True:
+            with measure(profile, "s3_list"):
+                page = next(pages, None)
+            if page is None:
+                break
             for entry in page.get("Contents", []):
                 key = entry["Key"]
-                if key.endswith("/"):
+                if key.endswith("/") and entry["Size"] == 0:
                     continue
-                yield key[len(source.prefix) :], key, entry["ETag"]
+                yield key, entry["ETag"], entry["Size"]
 
-    def objects(self, source: SourceConfig) -> list[tuple[str, str, str]]:
-        """Return inputs ordered lexicographically by their complete relative paths."""
-        return sorted(self.input_files(source))
-
-    def ingest_source(self, source: SourceConfig) -> None:
-        """Consume new objects and checkpoint only the last completed relative key."""
-        state, state_etag = self.read_checkpoint(source)
-        discovered = self.objects(source)
-        if not discovered:
-            return
-        ceiling = discovered[-1][0]
-        # Listings are not snapshots. Once the ceiling is visible, the source
-        # contract closes all lower keys; a second listing can enumerate them.
-        for relative, key, etag in self.objects(source):
+    def ingest_source(self, source: SourceConfig, profile: SourceProfile | None = None) -> None:
+        """Process each pending object regardless of name or arrival order."""
+        for key, etag, size in self.input_files(source, profile):
             check_for_sigterm()
-            if relative > ceiling:
-                break
-            lower = state["last_key"] if state["last_key"] is not None else source.start_at
-            if lower is not None and relative < lower:
-                continue
-            if relative == state["last_key"]:
-                if etag != state["last_etag"]:
-                    raise ValueError(f"Previously processed input object changed: {key}")
-                continue
+            if profile is not None:
+                profile.objects_attempted += 1
+                profile.input_bytes += size
             log = ProcessLogger("ingest_cloudevents", source=source.name, object_key=key)
             log.log_start()
-            self.ingest_object(source, key, etag, log)
-            state["last_key"] = relative
-            state["last_etag"] = etag
-            state_etag = self.save_checkpoint(source, state, state_etag)
+            count, ignored = self.ingest_object(source, key, etag, profile)
+            log.add_metadata(events=count, ignored_events=ignored, output_rows=count - ignored)
+            archive_object(self.client, source, key, etag, profile)
+            if profile is not None:
+                profile.objects_archived += 1
             log.log_complete()
 
-    def ingest_object(self, source: SourceConfig, key: str, etag: str, log: ProcessLogger) -> None:
+    def ingest_object(
+        self, source: SourceConfig, key: str, etag: str, profile: SourceProfile | None = None
+    ) -> tuple[int, int]:
         """Validate the object's events before writing any of its destination tables."""
         rows: dict[str, list[dict[str, Any]]] = {}
         ignored = 0
         count = 0
-        for event in read_events(self.client, source.bucket, key, etag):
-            count += 1
-            event_type = event["type"]
-            if event_type not in source.types:
-                ignored += 1
-                continue
-            rows.setdefault(event_type, []).append(self.projections[event_type].row(event))
+        with measure(profile, "read_decode_validate"):
+            for event in read_events(self.client, source.bucket, key, etag):
+                count += 1
+                event_type = event["type"]
+                if event_type not in source.types:
+                    ignored += 1
+                    continue
+                rows.setdefault(event_type, []).append(self.projections[event_type].row(event))
+        if profile is not None:
+            profile.events_read += count
+            profile.events_routed += count - ignored
         for event_type, batch in rows.items():
-            write_rows(self.projections[event_type], batch)
-        log.add_metadata(events=count, ignored_events=ignored, output_rows=sum(map(len, rows.values())))
+            write_rows(self.projections[event_type], batch, profile)
+        return count, ignored
 
-    def run_once(self) -> None:
+    def run_once(self, *, profile: bool = False) -> None:
         """Run one poll across the configured sources, stopping on the first failure."""
         for source in self.config.sources:
-            self.ingest_source(source)
+            timings = SourceProfile() if profile else None
+            completed = False
+            try:
+                self.ingest_source(source, timings)
+                completed = True
+            finally:
+                if timings is not None:
+                    timings.log(source.name, completed)
 
 
 def start() -> None:
@@ -264,6 +212,7 @@ def start() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--once", action="store_true", help="Process currently visible objects and exit")
+    parser.add_argument("--profile", action="store_true", help="Log stage timings for each source per poll")
     args = parser.parse_args()
     os.environ["SERVICE_NAME"] = "event_ingestion"
     signal.signal(signal.SIGTERM, handle_ecs_sigterm)
@@ -275,7 +224,7 @@ def start() -> None:
         ingestion = Ingestion(config)
         while True:
             check_for_sigterm()
-            ingestion.run_once()
+            ingestion.run_once(profile=args.profile)
             if args.once:
                 break
             for _ in range(config.poll_seconds):
