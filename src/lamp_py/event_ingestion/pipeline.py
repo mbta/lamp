@@ -13,7 +13,6 @@ from pathlib import Path
 import signal
 import time
 from typing import Any, Iterator
-from urllib.parse import quote
 
 import boto3
 from botocore.config import Config as S3ClientConfig
@@ -221,14 +220,13 @@ class Ingestion:
                     yield (key, etag), result
 
     def quarantine_object(self, source: SourceConfig, key: str, etag: str, event_type: str) -> None:
-        """Move an invalid file under its first failing event's claimed type."""
+        """Move an invalid file directly under the source's error prefix."""
         bucket, prefix = s3_location(source.error)
-        segment = quote(event_type, safe="")
-        if segment in (".", ".."):
-            segment = segment.replace(".", "%2E")
-        error_key = f"{prefix}{segment}/{key.rsplit('/', 1)[-1]}"
+        error_key = prefix + key.rsplit("/", 1)[-1]
         move_object(self.client, (source.bucket, key), (bucket, error_key), etag)
-        logging.warning("Quarantined invalid CloudEvent file %r to s3://%s/%s", key, bucket, error_key)
+        logging.warning(
+            "Quarantined file %r after validation failed for %r: s3://%s/%s", key, event_type, bucket, error_key
+        )
 
     def archive_batch(self, source: SourceConfig, batch: list[tuple[str, str]]) -> None:
         """Run independent copy/delete jobs and propagate failures to the ingestion loop."""

@@ -146,8 +146,8 @@ immutable event log, not CDC/entity-state reconstruction.
 Each source is processed in batches of up to `INPUT_FILES_PER_BATCH` input
 objects. The last batch is written even if it is smaller. Up to `READ_WORKERS`
 inputs in a batch are read and validated concurrently. If a supported event
-fails validation, the entire file moves to `<error>/<claimed-type>/<filename>`,
-using the first failing event's type and the original basename. No rows from
+fails validation, the entire file moves to `<error>/<filename>` using the
+original basename. The first failing event's type is logged. No rows from
 that file are written; valid files in the batch still proceed. Errors reading
 S3, malformed NDJSON, and envelopes without a usable type are not routed as
 schema failures and still stop the poll.

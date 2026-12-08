@@ -161,8 +161,8 @@ def test_parallel_reads_handle_invalid_input(
     else:
         service.run_once()
         assert target(primary_path).to_pyarrow_table().num_rows == 1
-        assert set(setup.s3.data) == {("archive", good_key), ("errors", "events/test.event/a.ndjson")}
-        assert setup.s3.data["errors", "events/test.event/a.ndjson"] == original
+        assert set(setup.s3.data) == {("archive", good_key), ("errors", "events/a.ndjson")}
+        assert setup.s3.data["errors", "events/a.ndjson"] == original
     assert sorted(setup.s3.reads) == sorted([good_key, key])
 
 
@@ -285,7 +285,7 @@ def test_new_fields_block_writes_and_archive(setup: Setup, primary_path: Path) -
     setup.add("events/sequence=1/a.ndjson", setup.event, changed)
     Ingestion(setup.config, setup.s3).run_once()
     assert not primary_path.exists()
-    assert set(setup.s3.data) == {("errors", "events/test.event/a.ndjson")}
+    assert set(setup.s3.data) == {("errors", "events/a.ndjson")}
 
 
 def test_quarantine_failed_copy_leaves_original(setup: Setup, primary_path: Path) -> None:
