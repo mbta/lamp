@@ -96,6 +96,16 @@ class ValueSchema:
     item: "ValueSchema | None" = None
     json_encoded: bool = False
 
+    def declared_values(self, value: Any) -> Any:
+        """Copy only declared fields for an additive-change compatibility check."""
+        if isinstance(value, dict):
+            return {
+                name: self.fields[name].declared_values(item) for name, item in value.items() if name in self.fields
+            }
+        if isinstance(value, list) and self.item is not None:
+            return [self.item.declared_values(item) for item in value]
+        return value
+
     def convert(self, value: Any, path: str = "") -> Any:
         """Reject undeclared properties before converting or JSON-encoding a value."""
         if value is None:
@@ -331,3 +341,14 @@ class Projection:
     def table(self, rows: list[dict[str, Any]]) -> pa.Table:
         """Convert every validated event to a row, including repeat deliveries."""
         return pa.Table.from_pylist(rows, schema=self.schema)
+
+    def has_only_undeclared_fields(self, event: dict[str, Any]) -> bool:
+        """Check whether a failed event would pass if its undeclared fields were removed."""
+        declared = self.root.declared_values(event)
+        if declared == event:
+            return False
+        try:
+            self.row(declared)
+        except (ValueError, OverflowError):
+            return False
+        return True

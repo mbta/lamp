@@ -68,8 +68,8 @@ The service validates JSON Schema Draft 2020-12 constraints and formats, then
 rejects undeclared fields recursively, including inside array elements and fields
 that will be JSON-encoded. This stricter check applies even when the upstream schema
 omits `additionalProperties: false`. CloudEvent extension fields must therefore
-be declared by the selected schema. Unknown event types are counted and ignored;
-unknown fields in a supported event send its entire file to the error prefix.
+be declared by the selected schema before they can be ingested. Unknown event
+types are counted and ignored.
 
 `$ref`, `allOf`, `oneOf`, and `anyOf` are resolved to derive a static table shape.
 An umbrella schema such as `com.mbta.railds.json` is specialized using its event
@@ -145,9 +145,15 @@ immutable event log, not CDC/entity-state reconstruction.
 
 Each source is processed in batches of up to `INPUT_FILES_PER_BATCH` input
 objects. The last batch is written even if it is smaller. Up to `READ_WORKERS`
-inputs in a batch are read and validated concurrently. If a supported event
-fails validation, the entire file moves to `<error>/<filename>` using the
-original basename. The first failing event's type is logged. No rows from
+inputs in a batch are read and validated concurrently. If undeclared fields
+are the only problem, the whole file stays in the incoming prefix and is
+retried on the next poll. LAMP checks this by validating and projecting a
+copy without the undeclared fields; it never writes that copy. Other valid
+files in the batch still proceed.
+
+If a supported event fails validation for another reason, even in a file
+that also has undeclared fields, the entire file moves to `<error>/<filename>`
+using the original basename. The invalid event's type is logged. No rows from
 that file are written; valid files in the batch still proceed. Errors reading
 S3, malformed NDJSON, and envelopes without a usable type are not routed as
 schema failures and still stop the poll.

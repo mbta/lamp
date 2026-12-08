@@ -278,11 +278,38 @@ def test_replacement_after_copy_is_not_deleted(setup: Setup, monkeypatch: pytest
     assert json.loads(setup.s3.data["incoming", key])["id"] == "replacement"
 
 
-def test_new_fields_block_writes_and_archive(setup: Setup, primary_path: Path) -> None:
-    """An undeclared field sends its entire object to the error path."""
+@pytest.mark.parametrize("closed_schema", [False, True])
+def test_new_fields_leave_file_pending(setup: Setup, primary_path: Path, closed_schema: bool) -> None:
+    """An additive field defers its whole file without blocking other files."""
+    if closed_schema:
+        path = Path(setup.config.schema_dir) / "common.json"
+        schema = json.loads(path.read_text())
+        schema["$defs"]["stop"]["additionalProperties"] = False
+        path.write_text(json.dumps(schema))
+    changed = deepcopy(setup.event)
+    changed["data"]["trips"][0]["stops"][0]["unexpected"] = 3
+    key = "events/sequence=1/a.ndjson"
+    good_key = "events/valid.ndjson"
+    setup.add(key, setup.event, changed)
+    original = setup.s3.data["incoming", key]
+    setup.add(good_key, {**setup.event, "id": "accepted"})
+    service = Ingestion(setup.config, setup.s3)
+    service.run_once()
+    service.run_once()
+    assert target(primary_path).to_pyarrow_table()["id"].to_pylist() == ["accepted"]
+    assert set(setup.s3.data) == {("incoming", key), ("archive", good_key)}
+    assert setup.s3.data["incoming", key] == original
+
+
+@pytest.mark.parametrize("same_event", [False, True])
+def test_new_fields_do_not_mask_other_errors(setup: Setup, primary_path: Path, same_event: bool) -> None:
+    """Invalid known fields still quarantine the file, even after an additive change."""
     changed = deepcopy(setup.event)
     changed["data"]["trips"][0]["unexpected"] = 3
-    setup.add("events/sequence=1/a.ndjson", setup.event, changed)
+    invalid = changed if same_event else deepcopy(setup.event)
+    invalid["data"]["trips"][0]["stops"][0]["delay"] = "bad"
+    key = "events/sequence=1/a.ndjson"
+    setup.add(key, changed, invalid)
     Ingestion(setup.config, setup.s3).run_once()
     assert not primary_path.exists()
     assert set(setup.s3.data) == {("errors", "events/a.ndjson")}

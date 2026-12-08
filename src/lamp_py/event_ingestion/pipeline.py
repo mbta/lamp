@@ -41,6 +41,10 @@ class InvalidEvent(ValueError):
         super().__init__(f"Invalid event of type {event_type}")
 
 
+class DeferredEvent(InvalidEvent):
+    """An event is valid apart from fields not yet declared in the schema."""
+
+
 def reject_constant(_: str) -> None:
     """Reject non-JSON numeric constants accepted by Python's decoder."""
     raise ValueError("Non-finite JSON number")
@@ -208,12 +212,18 @@ class Ingestion:
     def read_valid_files(
         self, source: SourceConfig, batch: tuple[tuple[str, str], ...]
     ) -> Iterator[tuple[tuple[str, str], tuple[RowsByType, int, int]]]:
-        """Return valid file results in listing order; move rejected files instead."""
+        """Return valid file results, leaving additive changes pending and quarantining invalid files."""
         with ThreadPoolExecutor(max_workers=READ_WORKERS) as pool:
             jobs = [pool.submit(self.read_object, source, key, etag) for key, etag in batch]
             for (key, etag), job in zip(batch, jobs, strict=True):
                 try:
                     result = job.result()
+                except DeferredEvent as error:
+                    logging.info(
+                        "Leaving file %r in the incoming prefix without ingesting: undeclared fields for %r",
+                        key,
+                        error.event_type,
+                    )
                 except InvalidEvent as error:
                     self.quarantine_object(source, key, etag, error.event_type)
                 else:
@@ -240,17 +250,23 @@ class Ingestion:
         rows: RowsByType = {}
         ignored = 0
         count = 0
+        deferred_type = None
         for event in read_events(self.client, source.bucket, key, etag):
             count += 1
             event_type = event["type"]
             if event_type not in source.types:
-                ignored += 1  # Should this be an error?
+                ignored += 1
                 continue
+            projection = self.projections[event_type]
             try:
-                rows.setdefault(event_type, []).append(self.projections[event_type].row(event))
+                rows.setdefault(event_type, []).append(projection.row(event))
             except (ValueError, OverflowError) as error:
-                raise InvalidEvent(event_type) from error
+                if not projection.has_only_undeclared_fields(event):
+                    raise InvalidEvent(event_type) from error
+                deferred_type = deferred_type or event_type
 
+        if deferred_type is not None:
+            raise DeferredEvent(deferred_type)
         return rows, count, ignored
 
     def run_once(self) -> None:
