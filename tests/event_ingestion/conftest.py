@@ -165,6 +165,7 @@ def setup(tmp_path: Path) -> Setup:
         bucket="incoming",
         prefix="events/",
         archive="s3://archive/events/",
+        error="s3://errors/events/",
         types=["test.event"],
     )
     config = Config(

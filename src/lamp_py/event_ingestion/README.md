@@ -32,7 +32,7 @@ objects and during polling waits. The existing LAMP Docker image contains this
 entry point; provide the configuration file to the container.
 
 [`example.json`](example.json) illustrates RailDS ingestion. Replace the placeholder
-buckets and prefixes with the actual input, archive, and output locations. This draft
+buckets and prefixes with the actual input, archive, error, and output locations. This draft
 does not provision AWS resources or enable a production source.
 
 Each entry in `tables` is keyed by the complete event `type` and specifies:
@@ -47,40 +47,29 @@ Each entry in `tables` is keyed by the complete event `type` and specifies:
 Multiple sources select from the same type-to-table definitions, so one event
 type has one destination. Different types cannot share a destination.
 
-### Profiling a run
-
-```sh
-poetry run event_ingestion --config /path/to/config.json --once --profile
-```
-
-Look for `event_ingestion_profile` JSON summaries (one per source per poll).
-Each reports elapsed wall time, attempted and archived object counts, listed
-bytes for attempted inputs, and event counts for objects that finished
-validation. Compare `total_ms` to find where most time went, and divide by
-`calls` for the mean; `max_ms` shows the slowest invocation. The listing times
-cover page iteration (including the final exhaustion check), not work between
-pages. `read_decode_validate` includes the S3 download, decompression, parsing
-and schema validation. Arrow conversion, Delta open/create/append, archive
-copy and source delete are timed separately. Startup and polling sleeps are
-not included. A failed poll also reports partial timings.
-
-Profiling is not a dry run: it still writes to Delta and archives processed
-inputs. Use a fresh input sample to compare runs, since archived files are
-no longer in the incoming prefix.
-
 ## Repository schema is the table contract
 
-All schema-defined top-level event fields become columns with their original
-names. Nested objects become structs and arrays become typed lists. There is
-exactly one row per supported event, even when its lists are empty. No fields are
-flattened, renamed, dropped, or unrolled.
+Envelope fields and the immediate children of a schema-defined `data` struct
+become top-level columns with their original names. For example, RailDS
+`data.variable_states` becomes `variable_states`. Deeper objects remain structs
+and arrays remain typed lists. If the schema declares `data` itself as an array
+with typed items, it stays in one list-valued `data` column. Other non-struct
+payloads retain their `data` column too. No arrays are unrolled: every supported
+event produces one row, even when its lists are empty. Promoted names must not
+collide with envelope columns (case-insensitively) or use the reserved `lamp_`
+prefix. If the schema allows `data` to be null or absent, its promoted columns
+are null in that row.
+
+Existing Delta tables with a nested `data` struct are incompatible with the
+promoted layout. Use a fresh destination and replay the archive to backfill, or
+migrate the existing table before resuming ingestion.
 
 The service validates JSON Schema Draft 2020-12 constraints and formats, then
 rejects undeclared fields recursively, including inside array elements and fields
 that will be JSON-encoded. This stricter check applies even when the upstream schema
 omits `additionalProperties: false`. CloudEvent extension fields must therefore
 be declared by the selected schema. Unknown event types are counted and ignored;
-unknown fields in a supported event stop ingestion without acknowledging the input.
+unknown fields in a supported event send its entire file to the error prefix.
 
 `$ref`, `allOf`, `oneOf`, and `anyOf` are resolved to derive a static table shape.
 An umbrella schema such as `com.mbta.railds.json` is specialized using its event
@@ -103,7 +92,8 @@ schemas are not supported in this draft and fail explicitly.
 ### Mixed-type fields
 
 Delta cannot represent a scalar union such as RailDS
-`data.variable_states[].value`, which allows a number, string, boolean, or null.
+`data.variable_states[].value` (`variable_states[].value` in the table), which
+allows a number, string, boolean, or null.
 **Only that field** is stored as a JSON-encoded string. Examples:
 
 | Input value | Stored string contents |
@@ -129,10 +119,11 @@ to ingestion time.
 
 ## S3 discovery and archiving
 
-Each source defines `name`, incoming `bucket` and `prefix`, an `archive` S3 URI,
-and an allowlist of `types`. The input prefix must end in `/`. Input, archive,
-schema (when on S3), and table prefixes must not overlap. The archive can be in
-the same bucket or a different bucket; each object keeps its input-relative key.
+Each source defines `name`, incoming `bucket` and `prefix`, required `archive`
+and `error` S3 URIs, and an allowlist of `types`. The input prefix must end in `/`.
+Input, archive, error, schema (when on S3), and table prefixes must not overlap.
+The archive and error prefixes can be in the same bucket as the input or in
+different buckets. Archived objects keep their input-relative keys.
 
 Publish complete, immutable objects under unique keys. Keys need not be
 monotonic or contain timestamps. Every poll streams the incoming listing page
@@ -152,20 +143,35 @@ enforced as a unique key. The service appends one row per allowed event,
 including repeat deliveries within or across input objects. This is an
 immutable event log, not CDC/entity-state reconstruction.
 
-The entire input object is parsed and its allowed events validated before its
-first table write. After all Delta writes succeed, the service conditionally
-copies the input to the archive and then deletes the incoming object only if its
-ETag still matches. Archive copies preserve the event bytes, not original
+Each source is processed in batches of up to `INPUT_FILES_PER_BATCH` input
+objects. The last batch is written even if it is smaller. Up to `READ_WORKERS`
+inputs in a batch are read and validated concurrently. If a supported event
+fails validation, the entire file moves to `<error>/<claimed-type>/<filename>`,
+using the first failing event's type and the original basename. No rows from
+that file are written; valid files in the batch still proceed. Errors reading
+S3, malformed NDJSON, and envelopes without a usable type are not routed as
+schema failures and still stop the poll.
+
+After all Delta writes in a batch succeed, up to `ARCHIVE_WORKERS` inputs
+are archived concurrently. Each job conditionally copies one input, then
+deletes it only if the archive copy is confirmed and its ETag still matches.
+Archive and error copies preserve the event bytes, not original
 metadata: the service records an input revision marker to recognize a completed
-copy on retry. It never overwrites an unrelated archive object. Unknown-type-only
+copy on retry. It never overwrites an unrelated destination object. Unknown-type-only
 objects are also archived.
 
+The ingestion S3 client sizes its reusable connection pool to the larger of
+`READ_WORKERS` and `ARCHIVE_WORKERS`, since the two phases do not overlap.
+
 S3 and Delta do not share a transaction. If a table write, copy, or delete fails,
-the poll stops and pending objects remain retryable. A retry after any Delta
-commit for that object can append duplicates, including after a partial
-multi-table write. A copy can be visible in both prefixes until deletion
-succeeds. Run one worker per destination/configuration set; conditional S3
-requests are not a lock around Delta writes. Keep the archive prefix reserved
+the poll stops before starting another batch, but other archive jobs for the
+committed batch may finish. Pending objects remain retryable. A retry can append
+duplicates for any still-pending files whose rows were already committed,
+including after a partial multi-table write. A copy can be visible in both prefixes until deletion
+succeeds. Each append is committed before archiving; reusing the handle does not
+buffer writes. Run one writer per Delta destination and stop ingestion before
+externally modifying its tables. Conditional S3 requests are not a lock around
+Delta writes. Keep archive and error prefixes reserved
 for this service so that other writers cannot invalidate its retry checks.
 
 For replay, stop the normal job and copy the required archived objects into a
@@ -181,11 +187,11 @@ previously ingested. This can append duplicate rows.
 Delta readers must read the transaction log rather than glob Parquet files, which
 may include obsolete or uncommitted files. Compaction, retention, monitoring,
 infrastructure deployment and concrete production sources remain operational work.
-S3 decoding and listing are streamed, but one object's rows are held in memory.
-The archive uses S3 `CopyObject`, which supports objects up to 5 GB.
+S3 decoding and listing are streamed, but one batch's rows are held in memory.
+Archive and error moves use S3 `CopyObject`, which supports objects up to 5 GB.
 
 Use AWS credential chains/task roles, not credentials in configuration. Grant
-input `s3:ListBucket`, `s3:GetObject`, and `s3:DeleteObject`; archive
+input `s3:ListBucket`, `s3:GetObject`, and `s3:DeleteObject`; archive and error
 `s3:PutObject` and `s3:GetObject` (for metadata checks); and Delta read/write
 permissions, with appropriate KMS access. With S3 versioning, deleting the
 incoming key creates a delete marker; manage older versions with bucket

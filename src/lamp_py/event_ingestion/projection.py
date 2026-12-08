@@ -278,13 +278,24 @@ class Projection:
         self.root, self.validator = bundle.root(config.schema, event_type)
         if not pa.types.is_struct(self.root.dtype):
             raise ValueError("An event schema must define an object with named fields")
-        if any(name.lower().startswith("lamp_") for name in self.root.fields):
+        payload = self.root.fields.get("data")
+        self.payload_columns: tuple[str, ...] = ()
+        fields = list(self.root.dtype)
+        if payload is not None and pa.types.is_struct(payload.dtype):
+            self.payload_columns = tuple(payload.fields)
+            fields = [column for column in fields if column.name != "data"] + [
+                pa.field(name, node.dtype) for name, node in payload.fields.items()
+            ]
+        names = [column.name.lower() for column in fields]
+        if len(set(names)) != len(names):
+            raise ValueError("Payload columns conflict with CloudEvent envelope columns")
+        if any(name.startswith("lamp_") for name in names):
             raise ValueError("Schema uses reserved lamp_ metadata fields")
         self.partition_columns = ["lamp_event_date"]
         if config.partition == "hour":
             self.partition_columns.append("lamp_event_hour")
         self.schema = pa.schema(
-            list(self.root.dtype)
+            fields
             + [pa.field("lamp_row_id", pa.string(), nullable=False)]
             + [pa.field(name, pa.string(), nullable=False) for name in self.partition_columns]
         )
@@ -307,6 +318,9 @@ class Projection:
             raise ValueError("Event partition time must be a non-null timestamp string")
         instant = timestamp(event_time)
         row = self.root.convert(event)
+        if self.payload_columns:
+            payload = row.pop("data")
+            row.update(dict.fromkeys(self.payload_columns) if payload is None else payload)
         identity = json.dumps([event["source"], event["id"]], separators=(",", ":"))
         row["lamp_row_id"] = hashlib.sha256(identity.encode()).hexdigest()
         row["lamp_event_date"] = instant.strftime("%Y-%m-%d")

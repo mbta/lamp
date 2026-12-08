@@ -7,6 +7,7 @@
       "bucket": "REPLACE-WITH-INCOMING-BUCKET",
       "prefix": "cloudevents/railds/",
       "archive": "s3://REPLACE-WITH-PRIVATE-ARCHIVE-BUCKET/cloudevents/railds/",
+      "error": "s3://REPLACE-WITH-PRIVATE-ARCHIVE-BUCKET/errors/railds/",
       "types": ["com.mbta.railds.control-system.variables.v1"]
     }
   ],

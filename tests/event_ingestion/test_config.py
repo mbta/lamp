@@ -23,6 +23,7 @@ def test_declarative_json_config(setup: Setup, schema_source: str) -> None:
                 "bucket": "incoming",
                 "prefix": "events/",
                 "archive": "s3://archive/events/",
+                "error": "s3://errors/events/",
                 "types": ["test.event"],
             }
         ],
@@ -38,6 +39,7 @@ def test_declarative_json_config(setup: Setup, schema_source: str) -> None:
     expected = schema_source if schema_source.startswith("s3://") else setup.config.schema_dir
     assert config.schema_dir == expected
     assert config.tables["test.event"].schema == "event.json"
+    assert config.sources[0].error == "s3://errors/events/"
     definition["tables"]["test.event"]["columns"] = {"event_id": {"path": "/id"}}
     path.write_text(json.dumps(definition))
     with pytest.raises(TypeError, match="columns"):
@@ -49,6 +51,13 @@ def test_unsafe_archive_rejected(setup: Setup, archive: str) -> None:
     """Reject local storage or an archive that can overlap input or output."""
     with pytest.raises(ValueError, match="Overlapping ingestion prefixes|Expected an S3 bucket and prefix"):
         replace(setup.config, sources=[replace(setup.config.sources[0], archive=archive)])
+
+
+@pytest.mark.parametrize("error_path", ["s3://archive/events/rejected/", "s3://incoming/events/", "./errors"])
+def test_unsafe_error_path_rejected(setup: Setup, error_path: str) -> None:
+    """Reject error destinations that overlap other prefixes or are not on S3."""
+    with pytest.raises(ValueError, match="Overlapping ingestion prefixes|Expected an S3 bucket and prefix"):
+        replace(setup.config, sources=[replace(setup.config.sources[0], error=error_path)])
 
 
 def test_local_event_destination_rejected(setup: Setup) -> None:

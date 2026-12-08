@@ -1,9 +1,11 @@
 """Ingest RFC-19 events from S3 into Delta and archive completed objects."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import gzip
 import hashlib
+from itertools import batched
 import json
 import logging
 import os
@@ -11,49 +13,33 @@ from pathlib import Path
 import signal
 import time
 from typing import Any, Iterator
+from urllib.parse import quote
 
+import boto3
+from botocore.config import Config as S3ClientConfig
 from botocore.exceptions import ClientError
 from deltalake import DeltaTable, WriterProperties, write_deltalake
 from deltalake.exceptions import TableNotFoundError
 import pyarrow as pa
 
 from lamp_py.aws.ecs import check_for_sigterm, handle_ecs_sigterm
-from lamp_py.aws.s3 import get_s3_client
 from lamp_py.event_ingestion.config import Config, SourceConfig, load_config, s3_location
-from lamp_py.event_ingestion.profiling import SourceProfile, measure
 from lamp_py.event_ingestion.projection import Projection, SchemaBundle
 from lamp_py.event_ingestion.schema_staging import staged_schemas
 from lamp_py.runtime_utils.process_logger import ProcessLogger
 
+INPUT_FILES_PER_BATCH = 100
+READ_WORKERS = 30
+ARCHIVE_WORKERS = 30
+RowsByType = dict[str, list[dict[str, Any]]]
 
-def write_rows(projection: Projection, rows: list[dict[str, Any]], profile: SourceProfile | None = None) -> None:
-    """Append validated events without scanning target rows or evolving the schema."""
-    if not rows:
-        return
 
-    with measure(profile, "arrow_conversion"):
-        data = projection.table(rows)
-    try:
-        with measure(profile, "delta_open"):
-            target = DeltaTable(projection.config.destination)
-    except TableNotFoundError:
-        target = None
+class InvalidEvent(ValueError):
+    """An event failed validation or projection for its claimed type."""
 
-    if target is not None:
-        if not pa.schema(target.schema().to_arrow()).equals(data.schema):
-            raise ValueError(f"Delta schema differs from configured projection for {projection.event_type}")
-
-        if target.metadata().partition_columns != projection.partition_columns:
-            raise ValueError(f"Delta partitioning differs from configuration for {projection.event_type}")
-
-    with measure(profile, "delta_create" if target is None else "delta_append"):
-        write_deltalake(
-            projection.config.destination if target is None else target,
-            data,
-            mode="append",
-            partition_by=projection.partition_columns,
-            writer_properties=WriterProperties(compression="ZSTD"),
-        )
+    def __init__(self, event_type: str) -> None:
+        self.event_type = event_type
+        super().__init__(f"Invalid event of type {event_type}")
 
 
 def reject_constant(_: str) -> None:
@@ -87,111 +73,192 @@ def read_events(client: Any, bucket: str, key: str, etag: str) -> Iterator[dict[
                 stream.close()
 
 
-def archive_object(
-    client: Any, source: SourceConfig, key: str, etag: str, profile: SourceProfile | None = None
-) -> None:
+def archive_object(client: Any, source: SourceConfig, key: str, etag: str) -> None:
     """Create the archive without overwriting an unrelated object, then remove the input."""
     bucket, prefix = s3_location(source.archive)
     archive_key = prefix + key[len(source.prefix) :]
-    revision = hashlib.sha256(json.dumps([source.bucket, key, etag]).encode()).hexdigest()
-    with measure(profile, "s3_archive_copy"):
-        try:
-            client.copy_object(
-                Bucket=bucket,
-                Key=archive_key,
-                CopySource={"Bucket": source.bucket, "Key": key},
-                CopySourceIfMatch=etag,
-                IfNoneMatch="*",
-                MetadataDirective="REPLACE",
-                Metadata={"lamp-source-revision": revision},
-            )
-        except ClientError as error:
-            if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
-                raise
-            # A previous attempt may have copied successfully before failing to delete.
-            existing = client.head_object(Bucket=bucket, Key=archive_key)
-            if existing.get("Metadata", {}).get("lamp-source-revision") != revision:
-                raise ValueError(f"Archive collision at s3://{bucket}/{archive_key}") from error
-    with measure(profile, "s3_input_delete"):
-        client.delete_object(Bucket=source.bucket, Key=key, IfMatch=etag)
+    move_object(client, (source.bucket, key), (bucket, archive_key), etag)
+
+
+def move_object(client: Any, original: tuple[str, str], destination: tuple[str, str], etag: str) -> None:
+    """Copy the same revision without overwriting, then conditionally delete the original."""
+    source_bucket, key = original
+    bucket, destination_key = destination
+    revision = hashlib.sha256(json.dumps([source_bucket, key, etag]).encode()).hexdigest()
+    try:
+        client.copy_object(
+            Bucket=bucket,
+            Key=destination_key,
+            CopySource={"Bucket": source_bucket, "Key": key},
+            CopySourceIfMatch=etag,
+            IfNoneMatch="*",
+            MetadataDirective="REPLACE",
+            Metadata={"lamp-source-revision": revision},
+        )
+    except ClientError as error:
+        if error.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+            raise
+        # A previous attempt may have copied successfully before failing to delete.
+        existing = client.head_object(Bucket=bucket, Key=destination_key)
+        if existing.get("Metadata", {}).get("lamp-source-revision") != revision:
+            raise ValueError(f"Move destination collision at s3://{bucket}/{destination_key}") from error
+    client.delete_object(Bucket=source_bucket, Key=key, IfMatch=etag)
 
 
 class Ingestion:
-    """Run serial ingestion; archive an object only after all its Delta writes succeed."""
+    """Process batches serially and archive their inputs after all Delta writes succeed."""
 
     def __init__(self, config: Config, client: Any = None) -> None:
         self.config = config
-        self.client = get_s3_client() if client is None else client
+        if client is None:
+            # Reads and archives run in separate phases, so only the larger pool matters.
+            client = boto3.client("s3", config=S3ClientConfig(max_pool_connections=max(READ_WORKERS, ARCHIVE_WORKERS)))
+        self.client = client
+        self.delta_tables: dict[str, DeltaTable] = {}
         with staged_schemas(config.schema_dir, self.client) as schema_dir:
             bundle = SchemaBundle(schema_dir)
             self.projections = {
                 event_type: Projection(event_type, table, bundle) for event_type, table in config.tables.items()
             }
 
-    def input_files(self, source: SourceConfig, profile: SourceProfile | None = None) -> Iterator[tuple[str, str, int]]:
+    def write_rows(self, projection: Projection, rows: list[dict[str, Any]]) -> None:
+        """Append validated rows and reuse the committed Delta snapshot on the next write."""
+        data = projection.table(rows)
+        destination = projection.config.destination
+        target = self.delta_tables.get(destination)
+        if target is None:
+            try:
+                target = DeltaTable(destination)
+            except TableNotFoundError:
+                write_deltalake(
+                    destination,
+                    data,
+                    mode="error",
+                    partition_by=projection.partition_columns,
+                    writer_properties=WriterProperties(compression="ZSTD"),
+                )
+                # Creation through a URI does not return a handle. Open it on the next append.
+                return
+
+            if not pa.schema(target.schema().to_arrow()).equals(data.schema):
+                raise ValueError(f"Delta schema differs from configured projection for {projection.event_type}")
+            if target.metadata().partition_columns != projection.partition_columns:
+                raise ValueError(f"Delta partitioning differs from configuration for {projection.event_type}")
+            self.delta_tables[destination] = target
+
+        write_deltalake(
+            target,
+            data,
+            mode="append",
+            partition_by=projection.partition_columns,
+            writer_properties=WriterProperties(compression="ZSTD"),
+        )
+
+    def input_files(self, source: SourceConfig) -> Iterator[tuple[str, str]]:
         """Yield incoming objects page by page without retaining or sorting the listing."""
         paginator = self.client.get_paginator("list_objects_v2")
-        pages = iter(paginator.paginate(Bucket=source.bucket, Prefix=source.prefix))
-        while True:
-            with measure(profile, "s3_list"):
-                page = next(pages, None)
-            if page is None:
-                break
+        for page in paginator.paginate(Bucket=source.bucket, Prefix=source.prefix):
             for entry in page.get("Contents", []):
                 key = entry["Key"]
                 if key.endswith("/") and entry["Size"] == 0:
                     continue
-                yield key, entry["ETag"], entry["Size"]
+                yield key, entry["ETag"]
 
-    def ingest_source(self, source: SourceConfig, profile: SourceProfile | None = None) -> None:
-        """Process each pending object regardless of name or arrival order."""
-        for key, etag, size in self.input_files(source, profile):
-            check_for_sigterm()
-            if profile is not None:
-                profile.objects_attempted += 1
-                profile.input_bytes += size
-            log = ProcessLogger("ingest_cloudevents", source=source.name, object_key=key)
-            log.log_start()
-            count, ignored = self.ingest_object(source, key, etag, profile)
-            log.add_metadata(events=count, ignored_events=ignored, output_rows=count - ignored)
-            archive_object(self.client, source, key, etag, profile)
-            if profile is not None:
-                profile.objects_archived += 1
-            log.log_complete()
+    def ingest_source(self, source: SourceConfig) -> None:
+        """Process full batches and flush any remaining files when the listing ends."""
+        for batch in batched(self.input_files(source), INPUT_FILES_PER_BATCH):
+            self.ingest_batch(source, batch)
 
-    def ingest_object(
-        self, source: SourceConfig, key: str, etag: str, profile: SourceProfile | None = None
-    ) -> tuple[int, int]:
-        """Validate the object's events before writing any of its destination tables."""
-        rows: dict[str, list[dict[str, Any]]] = {}
+    def ingest_batch(self, source: SourceConfig, batch: tuple[tuple[str, str], ...]) -> None:
+        """Validate all inputs, commit once per destination, then archive each input."""
+        log = ProcessLogger("ingest_cloudevents", source=source.name, object_keys=",".join(key for key, _ in batch))
+        log.log_start()
+
+        check_for_sigterm()
+        rows, counts, accepted = self.read_batch(source, batch)
+        count, ignored = counts
+        log.add_metadata(
+            events=count, ignored_events=ignored, output_rows=count - ignored, rejected_files=len(batch) - len(accepted)
+        )
+
+        check_for_sigterm()
+        for event_type, events in rows.items():
+            self.write_rows(self.projections[event_type], events)
+        log.add_metadata(output_written=True)
+
+        if accepted:
+            self.archive_batch(source, accepted)
+        log.log_complete()
+
+    def read_batch(
+        self, source: SourceConfig, batch: tuple[tuple[str, str], ...]
+    ) -> tuple[RowsByType, tuple[int, int], list[tuple[str, str]]]:
+        """Collect valid files and quarantine files that fail event validation."""
+        rows: RowsByType = {}
+        accepted: list[tuple[str, str]] = []
+        total_count = 0
+        total_ignored = 0
+        for input_file, (object_rows, count, ignored) in self.read_valid_files(source, batch):
+            accepted.append(input_file)
+            total_count += count
+            total_ignored += ignored
+            for event_type, events in object_rows.items():
+                rows.setdefault(event_type, []).extend(events)
+        return rows, (total_count, total_ignored), accepted
+
+    def read_valid_files(
+        self, source: SourceConfig, batch: tuple[tuple[str, str], ...]
+    ) -> Iterator[tuple[tuple[str, str], tuple[RowsByType, int, int]]]:
+        """Return valid file results in listing order; move rejected files instead."""
+        with ThreadPoolExecutor(max_workers=READ_WORKERS) as pool:
+            jobs = [pool.submit(self.read_object, source, key, etag) for key, etag in batch]
+            for (key, etag), job in zip(batch, jobs, strict=True):
+                try:
+                    result = job.result()
+                except InvalidEvent as error:
+                    self.quarantine_object(source, key, etag, error.event_type)
+                else:
+                    yield (key, etag), result
+
+    def quarantine_object(self, source: SourceConfig, key: str, etag: str, event_type: str) -> None:
+        """Move an invalid file under its first failing event's claimed type."""
+        bucket, prefix = s3_location(source.error)
+        segment = quote(event_type, safe="")
+        if segment in (".", ".."):
+            segment = segment.replace(".", "%2E")
+        error_key = f"{prefix}{segment}/{key.rsplit('/', 1)[-1]}"
+        move_object(self.client, (source.bucket, key), (bucket, error_key), etag)
+        logging.warning("Quarantined invalid CloudEvent file %r to s3://%s/%s", key, bucket, error_key)
+
+    def archive_batch(self, source: SourceConfig, batch: list[tuple[str, str]]) -> None:
+        """Run independent copy/delete jobs and propagate failures to the ingestion loop."""
+        with ThreadPoolExecutor(max_workers=ARCHIVE_WORKERS) as pool:
+            jobs = [pool.submit(archive_object, self.client, source, key, etag) for key, etag in batch]
+            for job in jobs:
+                job.result()
+
+    def read_object(self, source: SourceConfig, key: str, etag: str) -> tuple[RowsByType, int, int]:
+        """Read, route, and validate one input object."""
+        rows: RowsByType = {}
         ignored = 0
         count = 0
-        with measure(profile, "read_decode_validate"):
-            for event in read_events(self.client, source.bucket, key, etag):
-                count += 1
-                event_type = event["type"]
-                if event_type not in source.types:
-                    ignored += 1
-                    continue
+        for event in read_events(self.client, source.bucket, key, etag):
+            count += 1
+            event_type = event["type"]
+            if event_type not in source.types:
+                ignored += 1  # Should this be an error?
+                continue
+            try:
                 rows.setdefault(event_type, []).append(self.projections[event_type].row(event))
-        if profile is not None:
-            profile.events_read += count
-            profile.events_routed += count - ignored
-        for event_type, batch in rows.items():
-            write_rows(self.projections[event_type], batch, profile)
-        return count, ignored
+            except (ValueError, OverflowError) as error:
+                raise InvalidEvent(event_type) from error
 
-    def run_once(self, *, profile: bool = False) -> None:
+        return rows, count, ignored
+
+    def run_once(self) -> None:
         """Run one poll across the configured sources, stopping on the first failure."""
         for source in self.config.sources:
-            timings = SourceProfile() if profile else None
-            completed = False
-            try:
-                self.ingest_source(source, timings)
-                completed = True
-            finally:
-                if timings is not None:
-                    timings.log(source.name, completed)
+            self.ingest_source(source)
 
 
 def start() -> None:
@@ -199,7 +266,6 @@ def start() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--once", action="store_true", help="Process currently visible objects and exit")
-    parser.add_argument("--profile", action="store_true", help="Log stage timings for each source per poll")
     args = parser.parse_args()
     os.environ["SERVICE_NAME"] = "event_ingestion"
     signal.signal(signal.SIGTERM, handle_ecs_sigterm)
@@ -211,7 +277,7 @@ def start() -> None:
         ingestion = Ingestion(config)
         while True:
             check_for_sigterm()
-            ingestion.run_once(profile=args.profile)
+            ingestion.run_once()
             if args.once:
                 break
             for _ in range(config.poll_seconds):

@@ -3,6 +3,7 @@
 from dataclasses import replace
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -34,8 +35,14 @@ def test_s3_schemas_match_local_bundle(setup: Setup, monkeypatch: pytest.MonkeyP
     local_job = pipeline.Ingestion(setup.config, setup.s3)
     assert not setup.s3.reads
     config = replace(setup.config, schema_dir="s3://schemas/releases/pinned")
-    monkeypatch.setattr(pipeline, "get_s3_client", lambda: setup.s3)
+    client_factory = Mock(return_value=setup.s3)
+    monkeypatch.setattr(pipeline.boto3, "client", client_factory)
+    monkeypatch.setattr(pipeline, "READ_WORKERS", 12)
+    monkeypatch.setattr(pipeline, "ARCHIVE_WORKERS", 30)
     remote_job = pipeline.Ingestion(config)
+    assert client_factory.call_count == 1
+    assert client_factory.call_args.args == ("s3",)
+    assert client_factory.call_args.kwargs["config"].max_pool_connections == 30
     assert set(setup.s3.reads) == {"releases/pinned/event.json", "releases/pinned/nested/common.json"}
     assert remote_job.projections["test.event"].row(setup.event) == local_job.projections["test.event"].row(setup.event)
     assert not list(staging_root.iterdir())

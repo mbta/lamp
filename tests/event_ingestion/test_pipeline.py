@@ -5,6 +5,7 @@ from dataclasses import replace
 import gzip
 import json
 from pathlib import Path
+from threading import Barrier
 from typing import Any
 
 from botocore.exceptions import ClientError
@@ -12,7 +13,7 @@ from deltalake import DeltaTable
 import pytest
 
 from lamp_py.event_ingestion.pipeline import Ingestion
-from lamp_py.event_ingestion import pipeline, profiling
+from lamp_py.event_ingestion import pipeline
 from lamp_py.event_ingestion.projection import Projection
 from .conftest import Setup
 
@@ -85,6 +86,31 @@ def test_archive_failure_retry_appends_again(setup: Setup, primary_path: Path, o
     assert ("incoming", key) not in setup.s3.data
 
 
+def test_archive_jobs_overlap_and_failed_copy_keeps_input(
+    setup: Setup, primary_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed copy leaves its input pending without preventing another job's move."""
+    failed_key = "events/failed.ndjson"
+    good_key = "events/good.ndjson"
+    setup.add(good_key, setup.event)
+    setup.add(failed_key, {**setup.event, "id": "failed"})
+    both_copying = Barrier(2, timeout=5)
+    copy = setup.s3.copy_object
+
+    def copy_in_parallel(**kwargs: Any) -> None:
+        both_copying.wait()
+        if kwargs["CopySource"]["Key"] == failed_key:
+            raise RuntimeError("Copy unavailable")
+        copy(**kwargs)
+
+    monkeypatch.setattr(setup.s3, "copy_object", copy_in_parallel)
+    with pytest.raises(RuntimeError, match="Copy unavailable"):
+        Ingestion(setup.config, setup.s3).run_once()
+
+    assert target(primary_path).to_pyarrow_table().num_rows == 2
+    assert set(setup.s3.data) == {("incoming", failed_key), ("archive", good_key)}
+
+
 def test_gzip_arrays_and_unknown_types(setup: Setup, primary_path: Path) -> None:
     """RFC-19 batches remain supported; empty payload arrays do not remove events."""
     key = "events/sequence=1/a.ndjson.gz"
@@ -104,8 +130,10 @@ def test_gzip_arrays_and_unknown_types(setup: Setup, primary_path: Path) -> None
 
 
 @pytest.mark.parametrize("malformed", [False, True])
-def test_invalid_object_does_not_commit_or_archive(setup: Setup, primary_path: Path, malformed: bool) -> None:
-    """One bad record prevents writes and archiving for the entire object."""
+def test_parallel_reads_handle_invalid_input(
+    setup: Setup, primary_path: Path, malformed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Input requests overlap; schema failures are quarantined, malformed NDJSON is fatal."""
     invalid = deepcopy(setup.event)
     invalid["data"]["trips"][0]["stops"][0]["delay"] = "bad"
     key = "events/sequence=1/a.txt" if malformed else "events/sequence=1/a.ndjson"
@@ -113,11 +141,29 @@ def test_invalid_object_does_not_commit_or_archive(setup: Setup, primary_path: P
     if malformed:
         # A syntactically bad record after valid events must also block the whole object.
         setup.s3.data["incoming", key] = json.dumps(setup.event).encode() + b"\nnot-json"
-    with pytest.raises(ValueError):
-        Ingestion(setup.config, setup.s3).run_once()
-    assert not primary_path.exists()
-    assert ("incoming", key) in setup.s3.data
-    assert ("archive", key) not in setup.s3.data
+    good_key = "events/valid.ndjson"
+    setup.add(good_key, setup.event)
+    both_reading = Barrier(2, timeout=5)
+    get = setup.s3.get_object
+
+    def get_in_parallel(**kwargs: Any) -> dict[str, Any]:
+        both_reading.wait()
+        return get(**kwargs)
+
+    monkeypatch.setattr(setup.s3, "get_object", get_in_parallel)
+    original = setup.s3.data["incoming", key]
+    service = Ingestion(setup.config, setup.s3)
+    if malformed:
+        with pytest.raises(ValueError, match="Invalid NDJSON"):
+            service.run_once()
+        assert not primary_path.exists()
+        assert set(setup.s3.data) == {("incoming", good_key), ("incoming", key)}
+    else:
+        service.run_once()
+        assert target(primary_path).to_pyarrow_table().num_rows == 1
+        assert set(setup.s3.data) == {("archive", good_key), ("errors", "events/test.event/a.ndjson")}
+        assert setup.s3.data["errors", "events/test.event/a.ndjson"] == original
+    assert sorted(setup.s3.reads) == sorted([good_key, key])
 
 
 def test_archive_collision_preserves_both_objects(setup: Setup) -> None:
@@ -126,7 +172,7 @@ def test_archive_collision_preserves_both_objects(setup: Setup) -> None:
     setup.add(key, setup.event)
     setup.s3.data["archive", key] = b"unrelated archive data"
     original = setup.s3.data["incoming", key]
-    with pytest.raises(ValueError, match="Archive collision"):
+    with pytest.raises(ValueError, match="Move destination collision"):
         Ingestion(setup.config, setup.s3).run_once()
     assert setup.s3.data["archive", key] == b"unrelated archive data"
     assert setup.s3.data["incoming", key] == original
@@ -138,7 +184,13 @@ def test_shared_type_routes_to_one_table(setup: Setup, primary_path: Path) -> No
         setup.config,
         sources=[
             setup.config.sources[0],
-            replace(setup.config.sources[0], name="second", prefix="second/", archive="s3://archive/second/"),
+            replace(
+                setup.config.sources[0],
+                name="second",
+                prefix="second/",
+                archive="s3://archive/second/",
+                error="s3://errors/second/",
+            ),
         ],
     )
     setup.add("events/sequence=1/new.ndjson", setup.event)
@@ -154,38 +206,35 @@ def test_shared_type_routes_to_one_table(setup: Setup, primary_path: Path) -> No
 def test_partial_multitable_write_retry_appends_to_both_tables(
     setup: Setup, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, primary_path: Path
 ) -> None:
-    """A failure in the second table leaves the object pending; retry appends to both."""
+    """A failure in the second table leaves every file in the batch pending."""
     second = replace(
         setup.config.tables["test.event"],
         destination=setup.config.tables["test.event"].destination + "-second",
     )
     setup.config.tables["second.event"] = second
     setup.config.sources[0].types.append("second.event")
-    setup.add(
-        "events/sequence=1/a.ndjson",
-        setup.event,
-        {**setup.event, "type": "second.event"},
-    )
-    writer = pipeline.write_rows
+    second_key = "events/second.ndjson"
+    first_key = "events/first.ndjson"
+    setup.add(second_key, {**setup.event, "type": "second.event"})
+    setup.add(first_key, setup.event)
+    service = Ingestion(setup.config, setup.s3)
+    writer = service.write_rows
 
-    def fail_second(
-        projection: Projection, rows: list[dict[str, Any]], profile: profiling.SourceProfile | None = None
-    ) -> None:
+    def fail_second(projection: Projection, rows: list[dict[str, Any]]) -> None:
         if projection.event_type == "second.event":
             raise RuntimeError("Second table unavailable")
-        writer(projection, rows, profile)
+        writer(projection, rows)
 
-    monkeypatch.setattr(pipeline, "write_rows", fail_second)
+    monkeypatch.setattr(service, "write_rows", fail_second)
     with pytest.raises(RuntimeError, match="Second table unavailable"):
-        Ingestion(setup.config, setup.s3).run_once()
+        service.run_once()
     assert target(primary_path).to_pyarrow_table().num_rows == 1
-    assert ("incoming", "events/sequence=1/a.ndjson") in setup.s3.data
-    assert ("archive", "events/sequence=1/a.ndjson") not in setup.s3.data
-    monkeypatch.setattr(pipeline, "write_rows", writer)
-    Ingestion(setup.config, setup.s3).run_once()
+    assert set(setup.s3.data) == {("incoming", first_key), ("incoming", second_key)}
+    monkeypatch.setattr(service, "write_rows", writer)
+    service.run_once()
     assert target(primary_path).to_pyarrow_table().num_rows == 2
     assert DeltaTable(delta_path(tmp_path, second.destination)).to_pyarrow_table().num_rows == 1
-    assert set(setup.s3.data) == {("archive", "events/sequence=1/a.ndjson")}
+    assert set(setup.s3.data) == {("archive", first_key), ("archive", second_key)}
 
 
 def test_schema_change_cannot_silently_evolve_delta(setup: Setup) -> None:
@@ -230,67 +279,43 @@ def test_replacement_after_copy_is_not_deleted(setup: Setup, monkeypatch: pytest
 
 
 def test_new_fields_block_writes_and_archive(setup: Setup, primary_path: Path) -> None:
-    """Even a schema-valid extra field must block the object before any Delta write."""
+    """An undeclared field sends its entire object to the error path."""
     changed = deepcopy(setup.event)
     changed["data"]["trips"][0]["unexpected"] = 3
     setup.add("events/sequence=1/a.ndjson", setup.event, changed)
-    with pytest.raises(ValueError, match="Undeclared fields"):
-        Ingestion(setup.config, setup.s3).run_once()
+    Ingestion(setup.config, setup.s3).run_once()
     assert not primary_path.exists()
-    assert set(setup.s3.data) == {("incoming", "events/sequence=1/a.ndjson")}
+    assert set(setup.s3.data) == {("errors", "events/test.event/a.ndjson")}
 
 
-def test_profile_summarizes_source_work(setup: Setup, caplog: pytest.LogCaptureFixture) -> None:
-    """Report separate create/append timings and reset counters for the next poll."""
-    setup.add("events/a.ndjson", setup.event, {"type": "unconfigured"})
-    setup.add("events/b.ndjson", {**setup.event, "id": "second"})
-    input_bytes = sum(len(data) for data in setup.s3.data.values())
-    service = Ingestion(setup.config, setup.s3)
-    service.run_once(profile=True)
-    service.run_once(profile=True)
-    service.run_once()
-
-    reports = [
-        json.loads(message.removeprefix("event_ingestion_profile "))
-        for message in caplog.messages
-        if message.startswith("event_ingestion_profile ")
-    ]
-    report, empty = reports
-    assert report["source"] == "test"
-    assert report["status"] == "complete"
-    assert report["objects_attempted"] == report["objects_archived"] == 2
-    assert report["input_bytes"] == input_bytes
-    assert report["events_read"] == 3
-    assert report["events_routed"] == 2
-    assert {stage: timing["calls"] for stage, timing in report["stages"].items()} == {
-        "s3_list": 3,
-        "read_decode_validate": 2,
-        "arrow_conversion": 2,
-        "delta_open": 2,
-        "delta_create": 1,
-        "delta_append": 1,
-        "s3_archive_copy": 2,
-        "s3_input_delete": 2,
-    }
-    assert report["elapsed_ms"] >= sum(timing["total_ms"] for timing in report["stages"].values())
-    assert 0 < report["stages"]["delta_open"]["max_ms"] <= report["stages"]["delta_open"]["total_ms"]
-    assert empty["objects_attempted"] == empty["objects_archived"] == 0
-    assert set(empty["stages"]) == {"s3_list"}
-
-
-def test_profile_logs_partial_work_without_masking_error(setup: Setup, caplog: pytest.LogCaptureFixture) -> None:
-    """An archive failure still emits the timings collected so far."""
-    setup.add("events/a.ndjson", setup.event)
+def test_quarantine_failed_copy_leaves_original(setup: Setup, primary_path: Path) -> None:
+    """Do not delete invalid input when the error destination cannot be written."""
+    setup.event["data"]["trips"] = "not a list"
+    key = "events/invalid.ndjson"
+    setup.add(key, setup.event)
     setup.s3.fail = "copy"
     with pytest.raises(RuntimeError, match="Copy unavailable"):
-        Ingestion(setup.config, setup.s3).run_once(profile=True)
-    (report,) = [
-        json.loads(message.removeprefix("event_ingestion_profile "))
-        for message in caplog.messages
-        if message.startswith("event_ingestion_profile ")
-    ]
-    assert report["status"] == "incomplete"
-    assert report["objects_attempted"] == 1
-    assert report["objects_archived"] == 0
-    assert report["stages"]["s3_archive_copy"]["calls"] == 1
-    assert "s3_input_delete" not in report["stages"]
+        Ingestion(setup.config, setup.s3).run_once()
+    assert set(setup.s3.data) == {("incoming", key)}
+    assert not primary_path.exists()
+
+
+def test_batch_commits_and_handle_reuse(setup: Setup, primary_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Commit a full batch and a remainder, then reuse the handle on the next poll."""
+    monkeypatch.setattr(pipeline, "INPUT_FILES_PER_BATCH", 2)
+    setup.add("events/a.ndjson", setup.event, {"type": "unconfigured"})
+    setup.add("events/b.ndjson", {**setup.event, "id": "second"})
+    setup.add("events/c.ndjson", {**setup.event, "id": "third"})
+    service = Ingestion(setup.config, setup.s3)
+    service.run_once()
+    commits = target(primary_path).history()
+    assert [commit["operationMetrics"]["num_added_rows"] for commit in commits] == [1, 2]
+    setup.add("events/d.ndjson", {**setup.event, "id": "fourth"})
+
+    def unexpected_open(_: str) -> DeltaTable:
+        pytest.fail("The next poll should reuse the existing Delta handle")
+
+    monkeypatch.setattr(pipeline, "DeltaTable", unexpected_open)
+    service.run_once()
+    assert sorted(target(primary_path).to_pyarrow_table()["id"].to_pylist()) == ["event-1", "fourth", "second", "third"]
+    assert all(bucket == "archive" for bucket, _ in setup.s3.data)

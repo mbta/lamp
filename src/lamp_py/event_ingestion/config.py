@@ -53,18 +53,20 @@ class TableConfig:
 
 @dataclass(frozen=True)
 class SourceConfig:
-    """An incoming S3 prefix and its archive for immutable event objects."""
+    """An incoming S3 prefix with separate archive and error destinations."""
 
     name: str
     types: list[str]
     bucket: str
     prefix: str
     archive: str
+    error: str
 
     def __post_init__(self) -> None:
         if not self.bucket or "/" in self.bucket or not self.prefix.strip("/") or not self.prefix.endswith("/"):
             raise ValueError("An input needs an S3 bucket and a dedicated prefix ending in '/'")
         s3_location(self.archive)
+        s3_location(self.error)
         if not re.fullmatch(r"[A-Za-z0-9_-]+", self.name):
             raise ValueError("Source names must be nonempty letters, digits, underscores or hyphens")
         if not self.types:
@@ -89,7 +91,7 @@ class Config:
         for source in self.sources:
             if set(source.types) - self.tables.keys():
                 raise ValueError(f"Source {source.name} references an unconfigured event type")
-            locations.extend([(source.bucket, source.prefix), s3_location(source.archive)])
+            locations.extend([(source.bucket, source.prefix), s3_location(source.archive), s3_location(source.error)])
         if str(self.schema_dir).startswith("s3://"):
             locations.append(s3_location(str(self.schema_dir)))
         # Reject nested prefixes too: an archive or table must never become input.
