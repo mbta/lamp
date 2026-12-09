@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
-from lamp_py.utils.json_schema import SchemaBundle
+from lamp_py.utils.schema_tools.json_schema import SchemaBundle
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
