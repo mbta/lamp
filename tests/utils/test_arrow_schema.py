@@ -7,8 +7,8 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from lamp_py.utils.arrow_schema import compile_arrow_schema
-from lamp_py.utils.json_schema import SchemaBundle
+from lamp_py.utils.schema_tools.json_schema import SchemaBundle
+from lamp_py.utils.schema_tools.jsonschema_to_arrow import compile_arrow_schema
 
 
 @pytest.fixture
