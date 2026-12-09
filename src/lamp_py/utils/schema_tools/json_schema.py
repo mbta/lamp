@@ -82,5 +82,16 @@ def _normalize_mbta_root_refs(schema: object) -> None:
     for keyword in ("allOf", "anyOf", "oneOf", "prefixItems"):
         for child in schema.get(keyword, []):
             _normalize_mbta_root_refs(child)
-    for keyword in ("items", "additionalProperties", "not", "if", "then", "else", "contains"):
+    for keyword in (
+        "items",
+        "additionalProperties",
+        "propertyNames",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "not",
+        "if",
+        "then",
+        "else",
+        "contains",
+    ):
         _normalize_mbta_root_refs(schema.get(keyword))
