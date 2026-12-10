@@ -52,7 +52,7 @@ def run_converter(converter: Converter) -> None:
 
 def ingest_gtfs_archive(metadata_queue: Queue[Optional[str]]) -> None:
     """
-    Ingest gtfs schedules from MBTA GTFS schedule archive
+    ingest gtfs schedules from MBTA GTFS schedule archive
     """
     logger = ProcessLogger(process_name="ingest_gtfs")
     logger.log_start()
@@ -65,7 +65,7 @@ def ingest_gtfs_archive(metadata_queue: Queue[Optional[str]]) -> None:
 
 def ingest_s3_files(metadata_queue: Queue[Optional[str]], bucket_filter: str = DELTA) -> None:
     """
-    Get all of the filepaths currently in the incoming bucket, sort them into
+    get all of the filepaths currently in the incoming bucket, sort them into
     batches of similar gtfs-rt files, convert each batch into tables, write the
     tables to parquet files in the springboard bucket, add the parquet
     filepaths to the metadata table as unprocessed, and move gtfs files to the
@@ -95,9 +95,9 @@ def ingest_s3_files(metadata_queue: Queue[Optional[str]], bucket_filter: str = D
                 config_type = ConfigType.from_filename(file_group[0])
                 # key is not in converters yet - create a new converter for this config type
                 if config_type not in converters:
-                    if config_type in (ConfigType.RT_ALERTS, ConfigType.VEHICLE_COUNT, ConfigType.SCHEDULE):
-                        converters[config_type] = GtfsConverter(config_type, metadata_queue)
-                    else:  # all TripUpdates, VehiclePositions
+                    # partitioned converter for the large gtfs-rt file types. rest are handled by the normal
+                    # non-partitioned converter.
+                    if "BUS_TRIP_UPDATES" in str(config_type) or "BUS_VEHICLE_POSITIONS" in str(config_type):
                         converters[config_type] = GtfsRtFullPartitionConverter(
                             config_type,
                             metadata_queue,
@@ -144,7 +144,7 @@ def ingest_s3_files(metadata_queue: Queue[Optional[str]], bucket_filter: str = D
 
 def ingest_gtfs(metadata_queue: Queue[Optional[str]], bucket_filter: str = DELTA) -> None:
     """
-    Ingest all gtfs file types
+    ingest all gtfs file types
 
     static schedule files should be ingested first
     """
