@@ -65,7 +65,7 @@ def ingest_gtfs_archive(metadata_queue: Queue[Optional[str]]) -> None:
 
 def ingest_s3_files(metadata_queue: Queue[Optional[str]], bucket_filter: str = LAMP) -> None:
     """
-    Get all of the filepaths currently in the incoming bucket, sort them into
+    get all of the filepaths currently in the incoming bucket, sort them into
     batches of similar gtfs-rt files, convert each batch into tables, write the
     tables to parquet files in the springboard bucket, add the parquet
     filepaths to the metadata table as unprocessed, and move gtfs files to the
@@ -148,7 +148,7 @@ def ingest_s3_files(metadata_queue: Queue[Optional[str]], bucket_filter: str = L
 
 def ingest_gtfs(metadata_queue: Queue[Optional[str]], bucket_filter: str = LAMP) -> None:
     """
-    Ingest all gtfs file types
+    ingest all gtfs file types
 
     static schedule files should be ingested first
     """

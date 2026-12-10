@@ -211,7 +211,7 @@ class GtfsRtConverter(Converter):
 
     def thread_init(self) -> None:
         """
-        Initialize the filesystem in each convert thread
+        initialize the filesystem in each convert thread
 
         update the active fs to use the s3 filesystem for all loading if the
         first file starts with s3
@@ -224,7 +224,7 @@ class GtfsRtConverter(Converter):
 
     def process_files(self) -> Iterable[pyarrow.table]:
         """
-        Iterate through all of the files to be converted
+        iterate through all of the files to be converted
 
         only yield a new table when table size crosses over min_rows of yield_check
         """
@@ -278,7 +278,7 @@ class GtfsRtConverter(Converter):
 
     def yield_check(self, process_logger: ProcessLogger, min_rows: int = 2_000_000) -> Iterable[pyarrow.table]:
         """
-        Yield all tables in the data_parts map that have been sufficiently
+        yield all tables in the data_parts map that have been sufficiently
         processed.
 
         @min_rows - how many rows the table must have to be yielded
@@ -384,7 +384,7 @@ class GtfsRtConverter(Converter):
 
     def partition_dt(self, table: pyarrow.Table) -> datetime:
         """
-        Verify partition structure of pyarrow Table
+        verify partition structure of pyarrow Table
 
         :param table: pyarrow Table to verify
 
@@ -436,7 +436,7 @@ class GtfsRtConverter(Converter):
 
     def make_hash_dataset(self, table: pyarrow.Table, local_path: str) -> pd.Dataset:
         """
-        Create dataset, with hash column, that will be written to parquet file
+        create dataset, with hash column, that will be written to parquet file
 
         :param table: pyarrow Table
         :param local_path: path to local parquet file
@@ -470,7 +470,7 @@ class GtfsRtConverter(Converter):
     # pylint too many local variables (more than 15)
     def write_local_pq_partition(self, table: pyarrow.Table, local_path: str) -> None:
         """
-        Merge pyarrow Table with existing local_path parquet file
+        merge pyarrow Table with existing local_path parquet file
 
         :param table: pyarrow Table
         :param local_path: path to local parquet file
@@ -627,7 +627,7 @@ class GtfsRtConverter(Converter):
 
     def clean_local_folders(self) -> None:
         """
-        Clean local temp folders
+        clean local temp folders
         """
         days_to_keep = 2
         root_folder = os.path.join(
@@ -647,7 +647,7 @@ class GtfsRtConverter(Converter):
 
     def move_s3_files(self) -> None:
         """
-        Move archive and error files to their respective s3 buckets.
+        move archive and error files to their respective s3 buckets.
         """
         if len(self.error_files) > 0:
             self.error_files = move_s3_objects(
