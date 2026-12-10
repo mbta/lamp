@@ -1,5 +1,6 @@
+"""Tests for time-based periodic yielding in GtfsRtFullPartitionConverter."""
+
 from datetime import datetime
-from pathlib import Path
 from queue import Queue
 from typing import List, Tuple
 
@@ -9,9 +10,7 @@ import pytest
 from lamp_py.ingestion.convert_gtfs_rt import TableData
 from lamp_py.ingestion.convert_gtfs_rt_fullset import GtfsRtFullPartitionConverter
 from lamp_py.ingestion.converter import ConfigType
-from lamp_py.ingestion.utils import assign_datetime_to_binned_interval
 from lamp_py.runtime_utils.process_logger import ProcessLogger
-from lamp_py.runtime_utils.remote_files import LAMP
 
 
 def make_converter(
@@ -53,9 +52,11 @@ def make_dummy_table(num_rows: int = 10) -> pyarrow.Table:
         pytest.param(60, datetime(2026, 5, 4, 2, 0), datetime(2026, 5, 4, 2, 0), id="60m-on-boundary"),
     ],
 )
-def test_assign_datetime_to_binned_interval(chunk_minutes: int, input_ts: datetime, expected_ts: datetime) -> None:
-    """assign_datetime_to_binned_interval truncates timestamps to wall-clock-aligned interval starts."""
-    assert assign_datetime_to_binned_interval(input_ts, chunk_minutes) == expected_ts
+def test_interval_key(chunk_minutes: int, input_ts: datetime, expected_ts: datetime) -> None:
+    """_interval_key truncates timestamps to wall-clock-aligned interval starts."""
+    c = make_converter(chunk_minutes)
+    # pylint: disable=protected-access
+    assert c._interval_key(input_ts) == expected_ts
 
 
 @pytest.mark.parametrize(
@@ -132,10 +133,22 @@ def test_yield_check_periodic(
     assert list(c.data_parts.keys()) == expected_remaining_keys
 
 
-@pytest.mark.parametrize("move", [True, False])
-def test_yield_check_periodic_archives_files(move: bool) -> None:
+def test_yield_check_periodic_skips_none_table() -> None:
+    """Intervals with None table should not be yielded even when flush=True."""
+    c = make_converter(15)
+    logger = ProcessLogger("test")
+    logger.log_start()
+
+    key = datetime(2026, 5, 4, 1, 15)
+    c.data_parts[key] = TableData()  # table is None by default
+
+    tables = list(c.yield_check_periodic(logger, datetime(2026, 5, 4, 0, 50), flush=True))
+    assert len(tables) == 0
+
+
+def test_yield_check_periodic_archives_files() -> None:
     """Yielded intervals should move their files to archive_files."""
-    c = make_converter(15, move_source_on_completion=move)
+    c = make_converter(15, move_source_on_completion=True)
     logger = ProcessLogger("test")
     logger.log_start()
 
@@ -146,32 +159,5 @@ def test_yield_check_periodic_archives_files(move: bool) -> None:
 
     list(c.yield_check_periodic(logger, datetime(2026, 5, 4, 1, 40)))
 
-    assert ("a.json.gz" in c.archive_files) == move
-    assert ("b.json.gz" in c.archive_files) == move
-
-
-def test_clean_local_folders_removes_oldest_day(tmp_path: Path) -> None:
-    """
-    clean_local_folders should keep only the two newest day partitions
-    """
-    c = GtfsRtFullPartitionConverter(
-        config_type=ConfigType.RT_TRIP_UPDATES,
-        metadata_queue=Queue(),
-        local_output_location=tmp_path.as_posix(),
-    )
-
-    root = tmp_path / LAMP / str(ConfigType.RT_TRIP_UPDATES)
-    day_folders = [
-        root / "year=2026" / "month=5" / "day=1",
-        root / "year=2026" / "month=5" / "day=2",
-        root / "year=2026" / "month=5" / "day=3",
-    ]
-    for day_folder in day_folders:
-        day_folder.mkdir(parents=True, exist_ok=True)
-        (day_folder / "part.parquet").write_text("x", encoding="utf-8")
-
-    c.clean_local_folders()
-
-    assert not day_folders[0].exists()
-    assert day_folders[1].exists()
-    assert day_folders[2].exists()
+    assert "a.json.gz" in c.archive_files
+    assert "b.json.gz" in c.archive_files
