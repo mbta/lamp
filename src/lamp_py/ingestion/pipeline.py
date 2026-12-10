@@ -23,7 +23,7 @@ DESCRIPTION = """Entry Point For GTFS Ingestion Scripts"""
 
 def main() -> None:
     """
-    Run the ingestion pipeline
+    run the ingestion pipeline
 
     * setup metadata queue metadata writer process
     * setup a glides kinesis reader
@@ -73,7 +73,7 @@ def main() -> None:
 
 
 def start() -> None:
-    """Configure and start the ingestion process"""
+    """configure and start the ingestion process"""
     clear_folder("/tmp")
     # setup handling shutdown commands
     signal.signal(signal.SIGTERM, handle_ecs_sigterm)
