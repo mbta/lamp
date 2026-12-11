@@ -45,7 +45,7 @@ def validate_environment(
         value = os.environ.get(key, None)
         if value is None:
             missing_required.append(key)
-
+            continue
         # do not log private variables
         if key in private_variables:
             value = "**********"
