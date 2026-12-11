@@ -18,7 +18,7 @@ REQUIRED = ["VAR_A", "VAR_B", "VAR_C"]
         ),
     ],
 )
-def test_validate_environment_required_variables(monkeypatch, missing, expectation) -> None:
+def test_validate_environment_required_variables(monkeypatch: pytest.MonkeyPatch, missing: list[str], expectation: pytest.RaisesExc) -> None:
     """Validation passes when every required name is set and reports all missing names otherwise."""
     monkeypatch.setenv("SERVICE_NAME", "test")
     for name in REQUIRED:
