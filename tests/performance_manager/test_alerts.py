@@ -84,7 +84,7 @@ def test_transform_translations(dy_gen: dy.random.Generator, tmp_path: Path, old
 
     # assert that all of the english text is processed as a translation
     def english_translation(translations: object) -> Optional[str]:
-        if not isinstance(translations, list):
+        if not pandas.api.types.is_list_like(translations):
             return None
         return next(
             (translation["text"] for translation in translations if translation["language"] == "en"),
