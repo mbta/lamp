@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 from lamp_py.runtime_utils.process_logger import ProcessLogger
 
 
-def get_local_engine(echo: bool = False) -> sa.future.engine.Engine:
+def get_local_engine(host: str, echo: bool = False) -> sa.future.engine.Engine:
     """
     Get an SQL Alchemy engine that connects to a MSSQL RDS
     """
@@ -22,25 +22,24 @@ def get_local_engine(echo: bool = False) -> sa.future.engine.Engine:
         # disable pyodbc pooling because sqlachemy does pooling
         pyodbc.pooling = False
 
-        db_host = os.environ.get("TM_DB_HOST")
         db_name = os.environ.get("TM_DB_NAME")
         db_user = os.environ.get("TM_DB_USER")
         db_password = os.environ.get("TM_DB_PASSWORD")
         db_port = int(os.environ.get("TM_DB_PORT", 0))
 
-        assert db_host is not None
+        assert host, "host must not be empty"
         assert db_name is not None
         assert db_user is not None
         assert db_password is not None
         assert db_port != 0
 
-        process_logger.add_metadata(host=db_host, database_name=db_name, user=db_user, port=db_port)
+        process_logger.add_metadata(host=host, database_name=db_name, user=db_user, port=db_port)
 
         connection = sa.URL.create(
             "mssql+pyodbc",
             username=db_user,
             password=db_password,
-            host=db_host,
+            host=host,
             port=db_port,
             database=db_name,
         )
@@ -67,11 +66,11 @@ class MSSQLManager:
     manager class for rds application operations
     """
 
-    def __init__(self, verbose: bool = False):
+    def __init__(self, host: str, verbose: bool = False):
         """
         initialize db manager object, creates engine and sessionmaker
         """
-        self.engine = get_local_engine(echo=verbose)
+        self.engine = get_local_engine(host=host, echo=verbose)
 
         self.session = sessionmaker(bind=self.engine)
 

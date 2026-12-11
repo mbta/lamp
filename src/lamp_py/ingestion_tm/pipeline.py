@@ -4,9 +4,10 @@ import logging
 import os
 
 from lamp_py.aws.ecs import check_for_parallel_tasks
-from lamp_py.runtime_utils.env_validation import validate_environment
-
 from lamp_py.ingestion_tm.ingest import ingest_tables
+from lamp_py.ingestion_tm.schema_probe import probe_v29_schema
+from lamp_py.runtime_utils.env_validation import validate_environment
+from lamp_py.runtime_utils.process_logger import ProcessLogger
 
 logging.getLogger().setLevel("INFO")
 DESCRIPTION = """Entry Point For TM Ingestion Scripts"""
@@ -31,12 +32,20 @@ def start() -> None:
         private_variables=[
             "TM_DB_PASSWORD",
         ],
+        optional_variables=[
+            "TM_V29_HOST",
+        ],
     )
 
     check_for_parallel_tasks()
 
     # run the main method
-    ingest_tables()
+    ingest_tables(os.environ["TM_DB_HOST"])
+
+    if v29_host := os.environ.get("TM_V29_HOST"):
+        probe_v29_schema(v29_host)
+    else:
+        ProcessLogger("tm_v29_schema_probe").log_warning(EnvironmentError("TM_V29_HOST is not set"))
 
 
 if __name__ == "__main__":
