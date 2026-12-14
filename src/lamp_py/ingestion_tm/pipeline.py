@@ -34,18 +34,24 @@ def start() -> None:
         ],
         optional_variables=[
             "TM_V29_HOST",
+            "TM_V29_PORT",
         ],
     )
 
     check_for_parallel_tasks()
 
     # run the main method
-    ingest_tables(os.environ["TM_DB_HOST"])
+    ingest_tables(os.environ["TM_DB_HOST"], int(os.environ["TM_DB_PORT"]))
 
-    if v29_host := os.environ.get("TM_V29_HOST"):
-        probe_v29_schema(v29_host)
+    # The probe is optional, so incomplete or malformed v29 settings are warnings rather than failures.
+    v29_host = os.environ.get("TM_V29_HOST")
+    v29_port = os.environ.get("TM_V29_PORT", "")
+    if v29_host and v29_port.isdecimal():
+        probe_v29_schema(v29_host, int(v29_port))
     else:
-        ProcessLogger("tm_v29_schema_probe").log_warning(EnvironmentError("TM_V29_HOST is not set"))
+        ProcessLogger("tm_v29_schema_probe").log_warning(
+            EnvironmentError("TM_V29_HOST and a numeric TM_V29_PORT must be set")
+        )
 
 
 if __name__ == "__main__":

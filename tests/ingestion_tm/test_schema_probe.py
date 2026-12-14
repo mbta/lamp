@@ -55,9 +55,9 @@ def test_probe_warns_per_table_and_continues(monkeypatch: pytest.MonkeyPatch, ca
     monkeypatch.setattr(schema_probe, "get_ingestion_jobs", lambda: jobs)
 
     with caplog.at_level(logging.INFO):
-        schema_probe.probe_v29_schema("v29-host")
+        schema_probe.probe_v29_schema("v29-host", 14330)
 
-    factory.assert_called_once_with(host="v29-host")
+    factory.assert_called_once_with(host="v29-host", port=14330)
     assert queried == ["READY", "MISSING_COLUMN", "INVISIBLE", "FORBIDDEN"]
     warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
     assert len(warnings) == 5  # four table warnings and one non-successful summary
@@ -81,7 +81,7 @@ def test_probe_logs_successful_summary(monkeypatch: pytest.MonkeyPatch, caplog: 
     monkeypatch.setattr(schema_probe, "get_ingestion_jobs", lambda: [job])
 
     with caplog.at_level(logging.INFO):
-        schema_probe.probe_v29_schema("v29-host")
+        schema_probe.probe_v29_schema("v29-host", 14330)
 
     assert "tables_checked=1, tables_warned=0" in caplog.text
     assert "columns=['ID:bigint']" in caplog.text
@@ -117,7 +117,7 @@ def test_probe_failures_are_warnings(
     configure_failure(monkeypatch)
 
     with caplog.at_level(logging.WARNING):
-        schema_probe.probe_v29_schema("v29-host")
+        schema_probe.probe_v29_schema("v29-host", 14330)
 
     for warning in expected_warnings:
         assert warning in caplog.text
