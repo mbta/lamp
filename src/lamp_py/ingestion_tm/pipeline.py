@@ -50,7 +50,7 @@ def start() -> None:
         probe_v29_schema(v29_host, int(v29_port))
     else:
         ProcessLogger("tm_v29_schema_probe").log_warning(
-            EnvironmentError("TM_V29_HOST and a numeric TM_V29_PORT must be set")
+            EnvironmentError("TM_V29_HOST and TM_V29_PORT must be set")
         )
 
 
