@@ -1,6 +1,7 @@
 # pylint: disable=too-many-positional-arguments,too-many-arguments, too-many-locals, redefined-outer-name, R0801
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
@@ -9,13 +10,13 @@ from typing import Dict, Iterable, List, Optional, Tuple
 import pyarrow
 import polars as pl
 
-from lamp_py.aws.s3 import replace_remote_parquet
+from lamp_py.aws.s3 import move_s3_objects, upload_file
+from lamp_py.ingestion.config_rt_trip import RtTripDetail
 from lamp_py.ingestion.convert_gtfs_rt import GtfsRtConverter, TableData
 from lamp_py.ingestion.converter import ConfigType
 
-from lamp_py.ingestion.utils import assign_datetime_to_binned_interval
 from lamp_py.runtime_utils.process_logger import ProcessLogger
-from lamp_py.runtime_utils.remote_files import LAMP, S3Location
+from lamp_py.runtime_utils.remote_files import LAMP, S3_ARCHIVE, S3_ERROR, S3Location
 
 
 # pylint: disable=too-many-arguments,too-many-instance-attributes
@@ -41,7 +42,7 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
         Initialize GTFS-RT fullset converter with time-chunked partitioning.
 
         Args:
-            config_type: Type of GTFS-RT configuration (trip updates, vehicle positions).
+            config_type: Type of GTFS-RT configuration (trip updates, vehicle positions, alerts).
             metadata_queue: Queue for metadata communication.
             local_output_location: Local directory for temporary parquet files.
             remote_output_location: S3 location for final output; if None, files stay local.
@@ -49,11 +50,6 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
             max_workers: Number of worker threads for parallel processing.
             time_chunk_minutes: Minutes for time-based partitioning (e.g., 15 min intervals).
             move_source_on_completion: If True, move source files to archive after completion.
-                For the LAMP usecase, `source` in this context refers to the `delta` or `archive`
-                bucket, for ingestion or backfill respectively. The output is uploaded regardless,
-                but the `source` is only conditionally moved.
-                    `delta` -> `archive` True, do this,
-                    `archive` -> `archive` False, don't do this
         """
         GtfsRtConverter.__init__(self, config_type, metadata_queue, max_workers=max_workers)
 
@@ -61,11 +57,8 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
             raise ValueError(
                 "time_chunk_minutes must be at least 5 to ensure proper partitioning and avoid too many small files"
             )
-
-        # Keep tmp_folder as the base temp root to match GtfsRtConverter helpers
-        # (clean_local_folders, continuous_pq_update, etc.), which append
-        # lamp/<config_type> internally.
-        self.tmp_folder = local_output_location
+        self.detail = RtTripDetail()
+        self.tmp_folder = os.path.join(local_output_location, LAMP, str(self.config_type))
         self.remote_output_location = remote_output_location
         self.data_parts: Dict[datetime, TableData] = {}
         self.filter = polars_filter
@@ -82,7 +75,7 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
         time_chunk_minutes parameter. It will also apply a polars filter to the
         data at the point of conversion from json.gz to pyarrow table, which
         should help reduce the amount of data being written out and speed up the
-        conversion process. This converter is suitable for live ingestion and
+        conversion process. This converter is applicable for live ingestion and
         backfill tasks.
         """
         process_logger = ProcessLogger(
@@ -94,8 +87,9 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
         process_logger.log_start()
 
         table_count = 0
+        move_futures: List[Future] = []
         try:
-            for table, partition_dt, was_flushed in self.process_files():
+            for table, partition_dt in self.process_files():
                 if table.num_rows == 0:
                     continue
 
@@ -106,9 +100,11 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
                     f"{partition_dt.isoformat()}.parquet",
                 )
 
-                local_path = os.path.join(self.tmp_folder, LAMP, str(self.config_type), path_suffix)
+                local_path = os.path.join(self.tmp_folder, path_suffix)
 
                 os.makedirs(Path(local_path).parent, exist_ok=True)
+
+                table = table.drop_columns(["year", "month", "day"])
 
                 self.write_local_pq_partition(table, local_path)
 
@@ -122,22 +118,17 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
 
                 # mirror on s3 if remote output location is provided
                 if self.remote_output_location is not None:
-
                     s3_path = os.path.join(self.remote_output_location.s3_uri, path_suffix)
-                    replace_remote_parquet(local_path, s3_path)
+                    upload_file(local_path, s3_path)
 
-                    if not was_flushed:
-                        # if this is a flush, don't mark it as ready for RPM to process via metadata
-                        # update the metadata table with the new s3 path for the converted file,
-                        # so it can be picked up by the next stage of the pipeline
-                        self.send_metadata(s3_path)
-
-                # try to get pyarrow to limit memory usage after each loop.
-                # this is a "ask nicely and pray" move...we can't manage memory directly in python.
-                pyarrow.default_memory_pool().release_unused()
-
+                pool = pyarrow.default_memory_pool()
+                pool.release_unused()
                 table_count += 1
                 process_logger.add_metadata(table_count=table_count)
+
+            # wait for all background s3 moves to finish
+            for future in move_futures:
+                future.result()
 
         except Exception as exception:
             process_logger.log_failure(exception)
@@ -149,19 +140,19 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
                 self.move_s3_files()
             self.clean_local_folders()
 
+    @staticmethod
+    def _move_s3_files_async(archive_files: List[str], error_files: List[str]) -> None:
+        """Move archive and error files to S3 in a background thread."""
+        if error_files:
+            move_s3_objects(error_files, os.path.join(S3_ERROR, LAMP))
+        if archive_files:
+            move_s3_objects(archive_files, os.path.join(S3_ARCHIVE, LAMP))
+
     def write_local_pq_partition(self, table: pyarrow.Table, local_path: str) -> None:
         """
-        Writes down current table to local_path.
+        Just write the file out..
 
-        If local_path already exists, that means that the previous loop iteration yielded an incomplete time chunk,
-        and we are now filling in the remaining record that is part of that chunk.
-
-        In that case, read the existing parquet file, concat with the new table, and write it back out.
-
-        Assumption:
-            - the new data is distinct from the existing data in local path - no duplicate records
-            - It is expected that new data in table is later timestamp than the existing data in local_path
-            - The time-orderedness is maintained by the s3 file query and yielding function upstream.
+        this should be already sorted by timestamp based on how self.files is yielded.
         """
         df: pl.DataFrame = pl.from_arrow(table).filter(self.filter)  # type: ignore[arg-type, assignment]
 
@@ -170,8 +161,12 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
         # and we are now filling in the remaining record that is part of that chunk
         if os.path.exists(local_path):
             existing_table: pl.DataFrame = pl.read_parquet(local_path)
-            df = pl.concat([existing_table, df], how="diagonal")
+            df = pl.concat([existing_table, df])
 
+        if not self.move_source_on_completion:
+            df = (
+                df.unique()
+            )  # unique is appropriate here to ensure we don't write duplicates when files are NOT moved for backfill usecase
         df.write_parquet(local_path, compression="zstd", compression_level=3)
 
     def process_files(self) -> Iterable[pyarrow.table]:
@@ -189,17 +184,23 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
         process_logger.log_start()
 
         with ThreadPoolExecutor(max_workers=self.max_workers, initializer=self.thread_init) as pool:
+            # for file in self.files:
+            #     result_dt, result_filename, rt_data = self.gz_to_pyarrow(file)
+
             for result_dt, result_filename, rt_data in pool.map(self.gz_to_pyarrow, self.files):
                 # errors in gtfs_rt conversions are handled in the gz_to_pyarrow
                 # function. if one is encountered, the datetime will be none. log
                 # the error and move on to the next file.
 
                 if result_dt is None:
-                    process_logger.add_metadata(result=result_dt, file=result_filename)
+                    logging.error(
+                        "skipping processing: %s",
+                        result_filename,
+                    )
                     continue
 
                 # create key for self.data_parts dictionary that bins based on the chunk interval
-                dt_part = assign_datetime_to_binned_interval(result_dt, self.time_chunk_minutes)
+                dt_part = self._interval_key(result_dt)
 
                 # create new self.table_groups entry for key if it doesn't exist
                 if dt_part not in self.data_parts:
@@ -220,9 +221,6 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
                 if len(self.data_parts) > 1:
                     yield from self.yield_check_periodic(process_logger, result_dt)
 
-        # at the end of the executor, there are no files remaining. we flush=true
-        # the partial subset of a chunk (likely) - and writes the temporary to local,
-        # Then on the next loop, it'll have a chance to finish fully and upload to s3.
         yield from self.yield_check_periodic(process_logger, flush=True)
 
         process_logger.add_metadata(file_count=0, number_of_rows=0)
@@ -241,12 +239,31 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
             ("trip_update.vehicle.id", "ascending"),
         ]
 
+    def _interval_key(self, ts: datetime) -> datetime:
+        """
+        Truncate a UTC datetime to its wall-clock-aligned interval start.
+
+        For time_chunk_minutes=15:
+            01:07 -> 01:00,  01:15 -> 01:15,  01:29 -> 01:15,  23:59 -> 23:45
+
+        Returns a naive datetime (no timezone) matching the existing data_parts key convention.
+        """
+        total_minutes = ts.hour * 60 + ts.minute
+        aligned_minutes = (total_minutes // self.time_chunk_minutes) * self.time_chunk_minutes
+        return datetime(
+            year=ts.year,
+            month=ts.month,
+            day=ts.day,
+            hour=aligned_minutes // 60,
+            minute=aligned_minutes % 60,
+        )
+
     def yield_check_periodic(
         self,
         process_logger: ProcessLogger,
         current_ts: datetime = datetime.now(),
         flush: bool = False,
-    ) -> Iterable[Tuple[pyarrow.table, datetime, bool]]:
+    ) -> Iterable[Tuple[pyarrow.table, datetime]]:
         """
         Yield completed time-chunk intervals from data_parts.
 
@@ -254,12 +271,12 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
 
         @current_ts - the feed timestamp of the file just processed
         @flush - if True, yield everything remaining
-
-        Returns an iterable of tuples: (table, interval_start, flush)
         """
-        current_interval = assign_datetime_to_binned_interval(current_ts, self.time_chunk_minutes)
+        current_interval = self._interval_key(current_ts)
         for iter_ts in list(self.data_parts.keys()):
             table = self.data_parts[iter_ts].table
+            if table is None:
+                continue
 
             # yield if we've moved past this interval
             # or if flushing all remaining data
@@ -277,6 +294,6 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
                 process_logger.add_metadata(file_count=0, number_of_rows=0, print_log=False)
                 process_logger.log_start()
 
-                yield (table, iter_ts, flush)
+                yield (table, iter_ts)
 
                 del self.data_parts[iter_ts]
