@@ -8,7 +8,12 @@ import pyarrow as pa
 import pytest
 
 from lamp_py.utils.schema_tools.json_schema import SchemaBundle
-from lamp_py.utils.schema_tools.jsonschema_to_arrow import compile_arrow_schema
+from lamp_py.utils.schema_tools.jsonschema_to_arrow import (
+    ValueSchema,
+    compile_arrow_schema,
+    declared_kinds,
+    literal_kind,
+)
 
 
 @pytest.fixture
@@ -73,6 +78,27 @@ def test_conversion_rejects_undeclared_nested_values(bundle: SchemaBundle) -> No
     compiled = compile_arrow_schema(bundle, "table.json")
     with pytest.raises(ValueError, match="Undeclared fields at /observations/0: extra"):
         compiled.root.convert(value)
+
+
+def test_conversion_rejects_unhandled_arrow_type() -> None:
+    """Do not fall back to Arrow's scalar converter for an unhandled type."""
+    with pytest.raises(ValueError, match="Unsupported Arrow type at /payload: binary"):
+        ValueSchema(pa.binary()).convert(b"data", path="/payload")
+
+
+def test_literal_kind_requires_an_actual_json_array() -> None:
+    """Distinguish JSON arrays and objects from unsupported Python values."""
+    assert literal_kind([]) == "array"
+    assert literal_kind({}) == "object"
+    with pytest.raises(ValueError, match="Unsupported JSON literal type: tuple"):
+        literal_kind(())
+
+
+def test_declared_kinds_intersects_type_const_and_enum() -> None:
+    """Overlapping keywords constrain the same value rather than acting as alternatives."""
+    schema = {"type": ["number", "boolean"], "const": 2.0, "enum": [2, False]}
+    assert declared_kinds(schema) == {"integer"}
+    assert declared_kinds({**schema, "enum": [False]}) == set()
 
 
 def test_event_type_narrows_the_schema_without_replacing_its_validator(tmp_path: Path) -> None:
