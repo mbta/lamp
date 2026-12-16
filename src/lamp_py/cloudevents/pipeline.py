@@ -22,9 +22,9 @@ from deltalake.exceptions import TableNotFoundError
 import pyarrow as pa
 
 from lamp_py.aws.ecs import check_for_sigterm, handle_ecs_sigterm
-from lamp_py.event_ingestion.cloudevent_projection import CloudEventProjection
-from lamp_py.event_ingestion.config import Config, SourceConfig, load_config, s3_location
-from lamp_py.event_ingestion.schema_staging import staged_schemas
+from lamp_py.cloudevents.cloudevent_projection import CloudEventProjection
+from lamp_py.cloudevents.config import Config, SourceConfig, load_config, s3_location
+from lamp_py.cloudevents.schema_staging import staged_schemas
 from lamp_py.runtime_utils.process_logger import ProcessLogger
 from lamp_py.utils.schema_tools.json_schema import SchemaBundle
 

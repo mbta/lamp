@@ -81,7 +81,7 @@ Some upstream MBTA schemas use `file.json#/` to mean a document root. This is no
 standard JSON Pointer root syntax (`file.json#`). The loader logs and normalizes
 that legacy spelling in memory for MBTA schema documents only; the upstream files
 are not modified. Ingestion uses the shared `lamp_py.utils.schema_tools` utilities
-for schema loading and Arrow conversion. The `event_ingestion` package defines
+for schema loading and Arrow conversion. The `cloudevents` package defines
 the CloudEvent row layout.
 
 Primitive schema types map to Boolean, int64, float64, string, date, and UTC
@@ -207,5 +207,5 @@ lifecycle rules. Keep destinations private and encrypted: retaining the
 complete schema includes any declared PII, with no field-selection/redaction layer.
 
 ```sh
-poetry run pytest tests/event_ingestion
+poetry run pytest tests/cloudevents
 ```

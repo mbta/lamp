@@ -6,7 +6,7 @@ import shutil
 from tempfile import TemporaryDirectory
 from typing import Any, Iterator
 
-from lamp_py.event_ingestion.config import s3_location
+from lamp_py.cloudevents.config import s3_location
 
 SCHEMA_STAGING_ROOT = Path("/tmp/lamp-event-ingestion-schemas")
 
