@@ -8,7 +8,7 @@ from typing import Any
 import pyarrow as pa
 import pytest
 
-from lamp_py.utils.schema_tools.cloudevent_projection import CloudEventProjection
+from lamp_py.event_ingestion.cloudevent_projection import CloudEventProjection
 from lamp_py.utils.schema_tools.json_schema import SchemaBundle
 from .conftest import Setup
 
