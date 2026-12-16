@@ -113,7 +113,7 @@ class Converter(ABC):
         self.metadata_queue: Queue[Optional[str]] = metadata_queue
 
     def add_files(self, files: List[str]) -> None:
-        """Add files to this converter"""
+        """add files to this converter"""
         self.files += files
 
     def reset_files(self) -> None:
@@ -121,12 +121,12 @@ class Converter(ABC):
         self.files = []
 
     def send_metadata(self, written_file: str) -> None:
-        """Send metadata path to rds writer process"""
+        """send metadata path to rds writer process"""
         self.metadata_queue.put(written_file)
 
     @abstractmethod
     def convert(self) -> None:
         """
-        Convert files to pyarrow tables, write them to s3 as parquete, and move
+        convert files to pyarrow tables, write them to s3 as parquete, and move
         files from incoming to archive (or error)
         """
