@@ -1,4 +1,9 @@
-"""Compile pinned JSON Schemas into Delta-compatible Arrow schemas and values."""
+"""
+Compile pinned JSON Schemas into Delta-compatible Arrow schemas and values.
+
+The compiler derives a stable shape from schema declarations, never from input rows.
+Use SchemaBundle to validate records before converting them with the compiled shape.
+"""
 
 from __future__ import annotations
 
@@ -32,24 +37,48 @@ def parse_utc_timestamp(value: str) -> datetime:
 
 
 def literal_kind(value: Any) -> str:
-    """Derive a type from an explicit schema constant, not an event value."""
+    """
+    Classify a JSON literal from a schema's ``const`` or ``enum``.
+
+    Check booleans before integers because Python treats ``bool`` as an ``int``
+    subclass. JSON Schema treats floats with no fractional part as integers.
+    """
     if value is None:
         return "null"
-    if isinstance(value, bool):
+    elif isinstance(value, bool):
         return "boolean"
-    if isinstance(value, int):
+    elif isinstance(value, int):
         return "integer"
-    if isinstance(value, float):
+    elif isinstance(value, float):
         return "integer" if value.is_integer() else "number"
-    if isinstance(value, str):
+    elif isinstance(value, str):
         return "string"
-    return "object" if isinstance(value, dict) else "array"
+    elif isinstance(value, dict):
+        return "object"
+    elif isinstance(value, list):
+        return "array"
+    else:
+        raise ValueError(f"Unsupported JSON literal type: {type(value).__name__}")
 
 
 def declared_kinds(schema: Mapping[str, Any]) -> set[str]:
-    """Return types allowed by explicit type/const/enum constraints."""
-    declared = schema.get("type", list(KINDS))
-    kinds = set([declared] if isinstance(declared, str) else declared)
+    """
+    Determine which JSON kinds can satisfy this fragment's type constraints.
+
+    Without ``type``, start with all JSON kinds. ``const`` and ``enum`` can both
+    narrow the result; neither takes precedence over the other. The full schema
+    validator still checks literal values, not just their kinds.
+    """
+    if "type" not in schema:
+        kinds = KINDS.copy()
+    elif isinstance(schema["type"], str):
+        kinds = {schema["type"]}
+    elif isinstance(schema["type"], list):
+        kinds = set(schema["type"])
+    else:
+        raise ValueError("JSON Schema type must be a string or a list of strings")
+
+    # JSON Schema's number type includes integers.
     if "number" in kinds:
         kinds.add("integer")
     if "const" in schema:
@@ -62,7 +91,12 @@ def declared_kinds(schema: Mapping[str, Any]) -> set[str]:
 def variants(
     schema: Schema, resolver: Resolver[Schema], event_type: str | None = None, depth: int = 0
 ) -> list[list[Fragment]]:
-    """Expand schema intersections/unions, keeping reference scopes and event discriminators."""
+    """
+    Expand a schema into alternative branches of jointly applied fragments.
+
+    Each fragment keeps its own reference resolver so nested references still
+    resolve relative to the document that declared them.
+    """
     if depth > 32:
         raise ValueError("Recursive schemas are not supported")
     if schema is False:
@@ -80,6 +114,7 @@ def variants(
     if "$ref" in schema:
         resolved = resolver.lookup(schema["$ref"])
         result = variants(resolved.contents, resolved.resolver, event_type, depth + 1)
+        # Draft 2020-12 applies sibling constraints alongside the referenced schema.
         result = [parts + [(schema, resolver)] for parts in result]
     for component in components:
         result = combine(result, variants(component, resolver, event_type, depth + 1))
@@ -101,7 +136,12 @@ def combine(left: list[list[Fragment]], right: list[list[Fragment]]) -> list[lis
 
 @dataclass
 class ValueSchema:
-    """A statically compiled value, including recursive strict-field checks."""
+    """
+    Describe how to convert one schema-defined value to Arrow.
+
+    Keep the property and item schemas even when the value is stored as a JSON
+    string, so conversion can still check for undeclared nested fields.
+    """
 
     dtype: pa.DataType
     fields: dict[str, ValueSchema] = field(default_factory=dict)
@@ -109,7 +149,12 @@ class ValueSchema:
     json_encoded: bool = False
 
     def convert(self, value: Any, path: str = "") -> Any:
-        """Reject undeclared properties before converting or JSON-encoding a value."""
+        """
+        Convert an already-validated value into the Python representation Arrow expects.
+
+        Missing declared properties become nulls. Undeclared properties raise
+        an error that identifies the containing object by its path.
+        """
         if value is None:
             return None
         converted: Any
@@ -124,21 +169,33 @@ class ValueSchema:
             converted = [self.item.convert(item, f"{path}/{index}") for index, item in enumerate(value)]
         else:
             converted = value
+
         if self.json_encoded:
+            # Encode the original value so unions preserve its JSON type and shape.
             return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False)
-        if pa.types.is_struct(self.dtype) or pa.types.is_list(self.dtype):
+        elif pa.types.is_struct(self.dtype) or pa.types.is_list(self.dtype):
             return converted
-        if pa.types.is_timestamp(self.dtype):
+        elif pa.types.is_timestamp(self.dtype):
             return parse_utc_timestamp(value)
-        if pa.types.is_date(self.dtype):
+        elif pa.types.is_date(self.dtype):
             return date.fromisoformat(value)
-        if pa.types.is_integer(self.dtype) and isinstance(value, float) and value.is_integer():
-            value = int(value)
-        return pa.scalar(value, type=self.dtype).as_py()
+        elif pa.types.is_integer(self.dtype):
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            return pa.scalar(value, type=self.dtype).as_py()
+        elif pa.types.is_boolean(self.dtype) or pa.types.is_floating(self.dtype) or pa.types.is_string(self.dtype):
+            return pa.scalar(value, type=self.dtype).as_py()
+        else:
+            raise ValueError(f"Unsupported Arrow type at {path or '/'}: {self.dtype}")
 
 
 def compile_value(branches: list[list[Fragment]], depth: int = 0) -> ValueSchema:
-    """Compile all schema-defined alternatives into one stable Arrow representation."""
+    """
+    Compile all compatible alternatives to one stable Arrow representation.
+
+    Null values stay null in the chosen Arrow type. Alternatives with no single
+    concrete representation, and objects without named fields, use a JSON string.
+    """
     if depth > 32:
         raise ValueError("Recursive schemas are not supported")
     viable = compatible_branches(branches)
@@ -146,6 +203,7 @@ def compile_value(branches: list[list[Fragment]], depth: int = 0) -> ValueSchema
     item = compile_items(viable, depth)
     kinds = set().union(*(kinds for _, kinds in viable)) - {"null"}
     if "number" in kinds:
+        # One floating-point Arrow type can represent both numeric alternatives.
         kinds.discard("integer")
     encoded = len(kinds) != 1 or ("object" in kinds and not fields)
     dtype = pa.string()
@@ -196,6 +254,7 @@ def compile_fields(viable: list[tuple[list[Fragment], set[str]]], depth: int) ->
                 if name in schema.get("properties", {})
             ]
             if constraints:
+                # Intersect declarations within this branch; keep other branches as alternatives.
                 merged: list[list[Fragment]] = [[]]
                 for constraint in constraints:
                     merged = combine(merged, constraint)
@@ -221,7 +280,12 @@ def compile_items(viable: list[tuple[list[Fragment], set[str]]], depth: int) -> 
 
 
 def primitive_type(kind: str, viable: list[tuple[list[Fragment], set[str]]]) -> pa.DataType:
-    """Map primitive schema types and consistently declared temporal formats to Arrow."""
+    """
+    Map primitive kinds to Arrow types.
+
+    Use a temporal type only if every viable string branch consistently declares
+    the same temporal format. Otherwise keep a string column.
+    """
     formats = [
         {schema["format"] for schema, _ in parts if "format" in schema} for parts, kinds in viable if "string" in kinds
     ]
@@ -234,7 +298,12 @@ def primitive_type(kind: str, viable: list[tuple[list[Fragment], set[str]]]) -> 
 
 @dataclass(frozen=True)
 class CompiledArrowSchema:
-    """A table schema and its compiled value converter."""
+    """
+    Pair a table's Arrow schema with the converter for a whole input object.
+
+    Use ``schema`` to construct Arrow tables and ``root.convert`` to prepare
+    each row after JSON Schema validation.
+    """
 
     schema: pa.Schema
     root: ValueSchema
@@ -242,9 +311,11 @@ class CompiledArrowSchema:
 
 def compile_arrow_schema(bundle: SchemaBundle, filename: str, *, event_type: str | None = None) -> CompiledArrowSchema:
     """
-    Compile an object schema, optionally narrowing top-level alternatives by their ``type`` property.
+    Compile an object schema into named Arrow columns without inspecting any data.
 
-    Use ``root.convert`` on objects already validated by ``bundle.validator(filename)``.
+    Pass ``event_type`` to narrow top-level alternatives with a ``type`` property
+    constrained by ``const`` or ``enum``. This changes only the derived Arrow
+    shape; ``bundle.validator(filename)`` still checks the full JSON Schema.
     """
     document, resolver = bundle.schema_context(filename)
     root = compile_value(variants(document, resolver, event_type))
