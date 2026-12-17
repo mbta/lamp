@@ -2,7 +2,7 @@ import datetime
 import os
 import random
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union, Iterable
 
 import dataframely as dy
 import pandas
@@ -83,7 +83,7 @@ def test_transform_translations(dy_gen: dy.random.Generator, tmp_path: Path, old
     assert new_column in alerts_processed.columns
 
     # assert that all of the english text is processed as a translation
-    def english_translation(translations: object) -> Optional[str]:
+    def english_translation(translations: Iterable) -> Optional[str]:
         if not pandas.api.types.is_list_like(translations):
             return None
         return next(
@@ -97,9 +97,7 @@ def test_transform_translations(dy_gen: dy.random.Generator, tmp_path: Path, old
     processed_translations = pl.from_pandas(alerts_processed).select("id", translation=pl.col(new_column))
 
     assert 0 == (
-        pl.from_pandas(raw_en_translations)
-        .join(processed_translations, how="anti", on=["id", "translation"])
-        .height
+        pl.from_pandas(raw_en_translations).join(processed_translations, how="anti", on=["id", "translation"]).height
     )
 
 
