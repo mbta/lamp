@@ -43,7 +43,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/python_deps
 
-      - run: poetry run black . --check
+      - run: poetry run black . --check --diff
 
   typing:
     name: Type Check

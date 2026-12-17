@@ -17,7 +17,9 @@ def test_full_validator_resolves_local_mbta_schemas(tmp_path: Path, caplog: pyte
     (tmp_path / "date.json").write_text(json.dumps(date_schema))
     (tmp_path / "count.json").write_text(json.dumps({"$id": base_uri + "count.json", "type": "integer"}))
     umbrella = tmp_path / "umbrella.json"
-    original = json.dumps({"$id": base_uri + umbrella.name, "oneOf": [{"$ref": "date.json#/"}, {"$ref": "count.json"}]})
+    original = json.dumps(
+            {"$id": base_uri + umbrella.name, "oneOf": [{"$ref": "date.json#/"}, {"$ref": "count.json"}]}
+    )
     umbrella.write_text(original)
 
     bundle = SchemaBundle(tmp_path)
