@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 from typing import Literal
 
+DEFAULT_SCHEMA_DIR = Path("/lamp/schemas")
+
 
 def s3_location(uri: str) -> tuple[str, str]:
     """Split an S3 URI that names a dedicated prefix, not an entire bucket."""
@@ -66,11 +68,11 @@ class SourceConfig:
 
 @dataclass(frozen=True)
 class Config:
-    """Service configuration with a pinned schema bundle in S3 or on disk."""
+    """Service configuration with a local schema bundle."""
 
-    schema_dir: Path | str
     sources: list[SourceConfig]
     tables: dict[str, TableConfig]
+    schema_dir: Path = DEFAULT_SCHEMA_DIR
     poll_seconds: int = 60
 
     def __post_init__(self) -> None:
@@ -83,8 +85,6 @@ class Config:
             if set(source.types) - self.tables.keys():
                 raise ValueError(f"Source {source.name} references an unconfigured event type")
             locations.extend([(source.bucket, source.prefix), s3_location(source.archive), s3_location(source.error)])
-        if str(self.schema_dir).startswith("s3://"):
-            locations.append(s3_location(str(self.schema_dir)))
         # Reject nested prefixes too: an archive or table must never become input.
         ordered = sorted(locations)
         for (bucket, prefix), (next_bucket, next_prefix) in zip(ordered, ordered[1:]):
@@ -99,6 +99,9 @@ def load_config(path: Path) -> Config:
     for event_type, definition in raw.pop("tables").items():
         tables[event_type] = TableConfig(**definition)
     sources = [SourceConfig(**source) for source in raw.pop("sources")]
-    schema_source = raw.pop("schema_dir")
-    schema_dir = schema_source if schema_source.startswith("s3://") else (path.parent / schema_source).resolve()
-    return Config(schema_dir=schema_dir, tables=tables, sources=sources, **raw)
+    if "schema_dir" in raw:
+        schema_source = raw["schema_dir"]
+        if not isinstance(schema_source, str) or schema_source.startswith("s3://"):
+            raise ValueError("schema_dir must be a local directory path")
+        raw["schema_dir"] = (path.parent / schema_source).resolve()
+    return Config(tables=tables, sources=sources, **raw)

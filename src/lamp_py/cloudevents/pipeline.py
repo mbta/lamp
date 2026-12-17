@@ -119,7 +119,7 @@ class Ingestion:
             client = boto3.client("s3", config=S3ClientConfig(max_pool_connections=max(READ_WORKERS, ARCHIVE_WORKERS)))
         self.client = client
         self.delta_tables: dict[str, DeltaTable] = {}
-        with staged_schemas(config.schema_dir, self.client) as schema_dir:
+        with staged_schemas(config.schema_dir) as schema_dir:
             bundle = SchemaBundle(schema_dir)
             self.projections = {
                 event_type: CloudEventProjection(
