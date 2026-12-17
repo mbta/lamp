@@ -7,7 +7,7 @@ import pytest
 from jsonschema.exceptions import SchemaError
 from referencing.exceptions import Unresolvable
 
-from lamp_py.utils.json_schema import SchemaBundle
+from lamp_py.utils.schema_tools.json_schema import SchemaBundle
 
 
 def test_full_validator_resolves_local_mbta_schemas(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -17,7 +17,9 @@ def test_full_validator_resolves_local_mbta_schemas(tmp_path: Path, caplog: pyte
     (tmp_path / "date.json").write_text(json.dumps(date_schema))
     (tmp_path / "count.json").write_text(json.dumps({"$id": base_uri + "count.json", "type": "integer"}))
     top_level_schema = tmp_path / "top_level_schema.json"
-    original = json.dumps({"$id": base_uri + top_level_schema.name, "oneOf": [{"$ref": "date.json#/"}, {"$ref": "count.json"}]})
+    original = json.dumps(
+        {"$id": base_uri + top_level_schema.name, "oneOf": [{"$ref": "date.json#/"}, {"$ref": "count.json"}]}
+    )
     top_level_schema.write_text(original)
 
     bundle = SchemaBundle(tmp_path)
