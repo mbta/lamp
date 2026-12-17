@@ -1,0 +1,22 @@
+{
+  "schema_dir": "s3://REPLACE-WITH-SCHEMA-BUCKET/releases/REPLACE-WITH-SCHEMA-REVISION/schemas/",
+  "poll_seconds": 60,
+  "sources": [
+    {
+      "name": "railds",
+      "bucket": "REPLACE-WITH-INCOMING-BUCKET",
+      "prefix": "cloudevents/railds/",
+      "archive": "s3://REPLACE-WITH-PRIVATE-ARCHIVE-BUCKET/cloudevents/railds/",
+      "error": "s3://REPLACE-WITH-PRIVATE-ARCHIVE-BUCKET/errors/railds/",
+      "types": ["com.mbta.railds.control-system.variables.v1"]
+    }
+  ],
+  "tables": {
+    "com.mbta.railds.control-system.variables.v1": {
+      "schema": "com.mbta.railds.json",
+      "destination": "s3://REPLACE-WITH-PRIVATE-OUTPUT-BUCKET/lamp/events/railds_variables",
+      "event_time": "/time",
+      "partition": "day"
+    }
+  }
+}
