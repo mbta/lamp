@@ -83,20 +83,24 @@ def test_transform_translations(dy_gen: dy.random.Generator, tmp_path: Path, old
     assert new_column in alerts_processed.columns
 
     # assert that all of the english text is processed as a translation
-    raw_en_translations = (
-        pl.from_pandas(extracted_alerts)
-        .select(
-            "id",
-            translation=pl.col(old_column)
-            .list.filter(pl.element().struct.field("language") == "en")
-            .list.first()
-            .struct.field("text"),
+    def english_translation(translations: object) -> Optional[str]:
+        if not isinstance(translations, list):
+            return None
+        return next(
+            (translation["text"] for translation in translations if translation["language"] == "en"),
+            None,
         )
-        .filter(pl.col("translation").is_not_null())
-    )
+
+    raw_en_translations = extracted_alerts[["id", old_column]].copy()
+    raw_en_translations["translation"] = raw_en_translations[old_column].apply(english_translation)
+    raw_en_translations = raw_en_translations.drop(columns=[old_column]).dropna(subset=["translation"])
     processed_translations = pl.from_pandas(alerts_processed).select("id", translation=pl.col(new_column))
 
-    assert 0 == raw_en_translations.join(processed_translations, how="anti", on=["id", "translation"]).height
+    assert 0 == (
+        pl.from_pandas(raw_en_translations)
+        .join(processed_translations, how="anti", on=["id", "translation"])
+        .height
+    )
 
 
 def generate_sample_timestamps(start_ts: int, end_ts: int) -> pandas.DataFrame:
