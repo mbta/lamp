@@ -127,6 +127,10 @@ disable = [
   "logging-fstring-interpolation",
   # dataframely uses classmethods for rules
   "no-self-argument",
+  # These three interfere with type-dispach pattterns
+  "no-else-return",
+  "too-many-return-statements",
+  "too-many-branches",
 ]
 good-names = ["e", "i", "s"]
 max-line-length = 120
