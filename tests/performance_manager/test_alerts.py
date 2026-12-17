@@ -97,9 +97,7 @@ def test_transform_translations(dy_gen: dy.random.Generator, tmp_path: Path, old
     processed_translations = pl.from_pandas(alerts_processed).select("id", translation=pl.col(new_column))
 
     assert 0 == (
-        pl.from_pandas(raw_en_translations)
-        .join(processed_translations, how="anti", on=["id", "translation"])
-        .height
+        pl.from_pandas(raw_en_translations).join(processed_translations, how="anti", on=["id", "translation"]).height
     )
 
 
