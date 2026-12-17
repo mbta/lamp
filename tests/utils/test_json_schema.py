@@ -18,7 +18,7 @@ def test_full_validator_resolves_local_mbta_schemas(tmp_path: Path, caplog: pyte
     (tmp_path / "count.json").write_text(json.dumps({"$id": base_uri + "count.json", "type": "integer"}))
     top_level_schema = tmp_path / "top_level_schema.json"
     original = json.dumps(
-            {"$id": base_uri + top_level_schema.name, "oneOf": [{"$ref": "date.json#/"}, {"$ref": "count.json"}]}
+        {"$id": base_uri + top_level_schema.name, "oneOf": [{"$ref": "date.json#/"}, {"$ref": "count.json"}]}
     )
     top_level_schema.write_text(original)
 
