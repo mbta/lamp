@@ -11,6 +11,8 @@ class TMExport(ABC):
     Abstract Base Class for TM Export jobs
     """
 
+    tm_table: str
+
     @property
     @abstractmethod
     def export_schema(self) -> pyarrow.schema:
