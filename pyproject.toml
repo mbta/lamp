@@ -19,7 +19,7 @@ transit_master_ingestion = 'lamp_py.ingestion_tm.pipeline:start'
 ad_hoc = 'lamp_py.ad_hoc.pipeline:start'
 lightswitch = 'lamp_py.publishing.lightswitch:pipeline'
 flashback = 'lamp_py.flashback.pipeline:pipeline'
-event_ingestion = 'lamp_py.cloudevents.pipeline:start'
+cloudevents = 'lamp_py.cloudevents.pipeline:start'
 
 [tool.poetry.dependencies]
 python = "^3.12"
