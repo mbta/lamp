@@ -1,5 +1,4 @@
 {
-  "schema_dir": "s3://REPLACE-WITH-SCHEMA-BUCKET/releases/REPLACE-WITH-SCHEMA-REVISION/schemas/",
   "poll_seconds": 60,
   "sources": [
     {
