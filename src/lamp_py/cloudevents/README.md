@@ -8,14 +8,16 @@ It is independent of the existing GTFS/Glides ingestion pipeline.
 
 ## Configuration and running
 
-Set `schema_dir` to the source of the upstream `schemas/` directory from a pinned
-repository revision. For ECS, use an immutable S3 prefix such as
-`s3://schema-bucket/releases/<commit>/schemas/`. For local testing, use a local
-directory such as `./schemas` (relative to the config file). At startup, the service
-stages JSON files under `/tmp/lamp-event-ingestion-schemas`, preserves their relative
-paths, and removes that run's snapshot after loading and compiling the schemas
-in memory. Schemas are not refreshed during a run. S3 staging requires
-`s3:ListBucket` and `s3:GetObject` access to the schema source.
+When `schema_dir` is omitted, the service loads schemas from `/lamp/schemas`,
+where the Docker image packages the `schemas/` directory from
+[mbta/schemas](https://github.com/mbta/schemas). The revision is chosen at build
+time with `--build-arg SCHEMAS_REF=<branch|tag|commit>` (default `main`); pin it to a
+commit for reproducible builds. For local testing, set `schema_dir` to an absolute
+directory path or one relative to the config file. S3 schema paths are not
+supported. At startup, the service stages JSON files under
+`/tmp/lamp-event-ingestion-schemas`, preserves their relative paths, and removes
+that run's snapshot after loading and compiling the schemas in memory. Schemas
+are not refreshed during a run.
 
 There is no separate ingestion schema, column mapping, or output-type override.
 The service does not fetch external `$ref` or event-provided `dataschema` URLs.
