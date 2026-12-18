@@ -26,7 +26,7 @@ def validate_environment(
     metadata = {"lamp_version": VERSION}
 
     # every pipeline needs a service name for logging
-    required_variables += ["SERVICE_NAME", "SENTRY_DSN", "ECS_TASK_GROUP"]
+    required_variables.append("SERVICE_NAME")
 
     # add required database variables
     for prefix in db_prefixes:
@@ -56,14 +56,14 @@ def validate_environment(
         metadata[key] = value
 
     # for optional variables, access ones that exist and add them to logs.
-    if optional_variables:
-        for key in optional_variables:
-            value = os.environ.get(key, None)
-            if value is not None:
-                # do not log private variables
-                if key in private_variables:
-                    value = "**********"
-                metadata[key] = value
+    optional_variables = (optional_variables or []) + ["SENTRY_DSN"]
+    for key in optional_variables:
+        value = os.environ.get(key, None)
+        if value is not None:
+            # do not log private variables
+            if key in private_variables:
+                value = "**********"
+            metadata[key] = value
 
     process_logger.add_metadata(**metadata)
 
@@ -93,7 +93,10 @@ def get_environment(env_var: str = "ECS_TASK_GROUP") -> str:
 
 
 def initialize_sentry() -> None:
-    """Initializes Sentry SDK with environment and release information."""
+    """Initialize Sentry SDK with environment and release information."""
+    dsn = os.getenv("SENTRY_DSN")
+    if not dsn:
+        return
     sentry_sdk.init(
         environment=get_environment(),
         release=VERSION,

@@ -4,9 +4,9 @@ import logging
 import os
 
 from lamp_py.aws.ecs import check_for_parallel_tasks
-from lamp_py.runtime_utils.env_validation import validate_environment, initialize_sentry
 from lamp_py.ingestion_tm.ingest import ingest_tables
 from lamp_py.ingestion_tm.schema_probe import probe_v29_schema
+from lamp_py.runtime_utils.env_validation import validate_environment, initialize_sentry
 from lamp_py.runtime_utils.process_logger import ProcessLogger
 
 logging.getLogger().setLevel("INFO")
