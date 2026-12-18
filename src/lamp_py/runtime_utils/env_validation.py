@@ -94,12 +94,17 @@ def get_environment(env_var: str = "ECS_TASK_GROUP") -> str:
 
 def initialize_sentry() -> None:
     """Initialize Sentry SDK with environment and release information."""
+    environment = os.environ.get("ENVIRONMENT")
+    server_name = os.environ.get("SERVICE_NAME")
+    pl = ProcessLogger(
+        "initialize_sentry", environment=environment, release=VERSION, send_default_pii=False, server_name=server_name
+    )
+    pl.log_start()
     dsn = os.getenv("SENTRY_DSN")
     if not dsn:
+        pl.add_metadata(dsn_present=False)
+        pl.log_complete()
         return
-    sentry_sdk.init(
-        environment=os.getenv("ENVIRONMENT"),
-        release=VERSION,
-        send_default_pii=False,
-        server_name=os.environ.get("SERVICE_NAME"),
-    )
+    sentry_sdk.init(environment=environment, release=VERSION, send_default_pii=False, server_name=server_name)
+    pl.add_metadata(dsn_present=True)
+    pl.log_complete()
