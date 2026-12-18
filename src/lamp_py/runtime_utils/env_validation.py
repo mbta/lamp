@@ -103,5 +103,3 @@ def initialize_sentry() -> None:
         send_default_pii=False,
         server_name=os.environ.get("SERVICE_NAME"),
     )
-
-    assert sentry_sdk.api.is_initialized(), "Sentry SDK failed to initialize."
