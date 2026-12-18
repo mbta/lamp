@@ -98,7 +98,7 @@ def initialize_sentry() -> None:
     if not dsn:
         return
     sentry_sdk.init(
-        environment=get_environment(),
+        environment=os.getenv("ENVIRONMENT"),
         release=VERSION,
         send_default_pii=False,
         server_name=os.environ.get("SERVICE_NAME"),
