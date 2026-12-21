@@ -20,7 +20,8 @@ def test_ingest_s3_files_stops_after_setup_failure(
     """Log the original error without continuing to uninitialized converters or marking success."""
     monkeypatch.setattr(ingest_gtfs, "file_list_from_s3", lambda **kwargs: ["bad-filename"])
 
-    def fail_grouping(files: list[str]) -> None:
+    def fail_grouping(_files: list[str]) -> None:
+        """Simulate a failure while grouping incoming files."""
         raise ValueError("bad filename")
 
     monkeypatch.setattr(ingest_gtfs, "group_sort_file_list", fail_grouping)
