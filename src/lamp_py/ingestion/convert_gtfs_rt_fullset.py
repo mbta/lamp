@@ -3,7 +3,7 @@
 from concurrent.futures import Future, ThreadPoolExecutor
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from queue import Queue
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -15,6 +15,7 @@ from lamp_py.ingestion.config_rt_trip import RtTripDetail
 from lamp_py.ingestion.convert_gtfs_rt import GtfsRtConverter, TableData
 from lamp_py.ingestion.converter import ConfigType
 
+from lamp_py.ingestion.utils import assign_datetime_to_binned_interval
 from lamp_py.runtime_utils.process_logger import ProcessLogger
 from lamp_py.runtime_utils.remote_files import LAMP, S3_ARCHIVE, S3_ERROR, S3Location
 
@@ -37,6 +38,8 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
         max_workers: int = 8,
         time_chunk_minutes: int = 15,
         move_source_on_completion: bool = False,
+        unique_config: bool = True,
+        lookback_count: int = 0,
     ) -> None:
         """
         Initialize GTFS-RT fullset converter with time-chunked partitioning.
@@ -49,6 +52,10 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
             polars_filter: Polars expression to filter data at conversion time; defaults to no filtering.
             max_workers: Number of worker threads for parallel processing.
             time_chunk_minutes: Minutes for time-based partitioning (e.g., 15 min intervals).
+            unique_config: Boolean indicating whether uniqueness is enforced.
+            lookback_count: Number of previous time chunks to maintain for uniqueness checks; used with unique_config
+                - if set to zero, does not apply unique
+                - if set to 1, applies unique to the current chunk and the previous chunk, etc.
             move_source_on_completion: If True, move source files to archive after completion.
         """
         GtfsRtConverter.__init__(self, config_type, metadata_queue, max_workers=max_workers)
@@ -57,13 +64,14 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
             raise ValueError(
                 "time_chunk_minutes must be at least 5 to ensure proper partitioning and avoid too many small files"
             )
-        self.detail = RtTripDetail()
         self.tmp_folder = os.path.join(local_output_location, LAMP, str(self.config_type))
         self.remote_output_location = remote_output_location
         self.data_parts: Dict[datetime, TableData] = {}
         self.filter = polars_filter
         self.move_source_on_completion = move_source_on_completion
         self.time_chunk_minutes = time_chunk_minutes
+        self.unique_output_flag = unique_config
+        self.lookback_count = lookback_count
 
     def convert(self) -> None:
         """
@@ -206,6 +214,7 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
                 if dt_part not in self.data_parts:
                     self.data_parts[dt_part] = TableData()
                     self.data_parts[dt_part].table = self.detail.transform_for_write(rt_data)
+                    self.data_parts[dt_part].yielded = False
                 else:
                     self.data_parts[dt_part].table = pyarrow.concat_tables(
                         [self.data_parts[dt_part].table, self.detail.transform_for_write(rt_data)]
@@ -218,7 +227,10 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
                 # can start yielding tables for the intervals that are complete.
                 # this relies on self.files being sorted - enforced by add_files(),
                 # and ThreadPoolExecutor/map yields __next__ iterator, i.e. returns in the right order
-                if len(self.data_parts) > 1:
+
+                needs_yield = any(not v.yielded for v in self.data_parts.values())
+
+                if len(self.data_parts) > 1 and needs_yield:
                     yield from self.yield_check_periodic(process_logger, result_dt)
 
         yield from self.yield_check_periodic(process_logger, flush=True)
@@ -239,24 +251,20 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
             ("trip_update.vehicle.id", "ascending"),
         ]
 
-    def _interval_key(self, ts: datetime) -> datetime:
+    def interval_keys(self, anchor: datetime, lookback_count: int) -> List[datetime]:
         """
-        Truncate a UTC datetime to its wall-clock-aligned interval start.
+        Return the anchor interval key followed by lookback_count prior interval keys.
 
-        For time_chunk_minutes=15:
-            01:07 -> 01:00,  01:15 -> 01:15,  01:29 -> 01:15,  23:59 -> 23:45
-
-        Returns a naive datetime (no timezone) matching the existing data_parts key convention.
+        The first element (index 0) is the anchor's own binned interval.
+        Subsequent elements step backwards by self.time_chunk_minutes each.
         """
-        total_minutes = ts.hour * 60 + ts.minute
-        aligned_minutes = (total_minutes // self.time_chunk_minutes) * self.time_chunk_minutes
-        return datetime(
-            year=ts.year,
-            month=ts.month,
-            day=ts.day,
-            hour=aligned_minutes // 60,
-            minute=aligned_minutes % 60,
-        )
+        return [
+            assign_datetime_to_binned_interval(
+                anchor - timedelta(minutes=self.time_chunk_minutes * i),
+                self.time_chunk_minutes,
+            )
+            for i in range(lookback_count + 1)
+        ]
 
     def yield_check_periodic(
         self,
@@ -272,28 +280,60 @@ class GtfsRtFullPartitionConverter(GtfsRtConverter):
         @current_ts - the feed timestamp of the file just processed
         @flush - if True, yield everything remaining
         """
-        current_interval = self._interval_key(current_ts)
+        current_interval = assign_datetime_to_binned_interval(current_ts, self.time_chunk_minutes)
+
         for iter_ts in list(self.data_parts.keys()):
             table = self.data_parts[iter_ts].table
             if table is None:
                 continue
 
-            # yield if we've moved past this interval
-            # or if flushing all remaining data
+            if self.data_parts[iter_ts].yielded:
+                continue
+
+            # yield if we've moved past this interval or flushing
             if flush or current_interval > iter_ts:
-                # only populate archive_files if we're in live ingestion mode
-                if self.move_source_on_completion:
-                    self.archive_files += self.data_parts[iter_ts].files
 
                 process_logger.add_metadata(
                     file_count=len(self.data_parts[iter_ts].files),
                     number_of_rows=table.num_rows,
                     interval_start=iter_ts.isoformat(),
                 )
-                process_logger.log_complete()
                 process_logger.add_metadata(file_count=0, number_of_rows=0, print_log=False)
-                process_logger.log_start()
 
-                yield (table, iter_ts)
+                if self.unique_output_flag and self.lookback_count > 0:
+                    keys = self.interval_keys(iter_ts, self.lookback_count)
+                    lookback_tables = [
+                        self.data_parts[k].table
+                        for k in keys
+                        if k in self.data_parts and self.data_parts[k].table is not None
+                    ]
+                    combined = pl.DataFrame(pyarrow.concat_tables(lookback_tables))
+                    dedup_cols = [c for c in combined.columns if c != "feed_timestamp"]
 
-                del self.data_parts[iter_ts]
+                    # keep="first" is very important here to keep the chunks stable
+                    # otherwise we will delete non-deterministic records from the
+                    # current chunk or previous chunks, changing the record that is
+                    # stored off between calls.
+                    combined = combined.unique(subset=dedup_cols, keep="first")
+
+                    table = (
+                        combined.filter(pl.col("feed_timestamp") >= int(iter_ts.timestamp()))
+                        .to_arrow()
+                        .cast(table.schema)
+                    )
+
+                yield (table, iter_ts, flush)
+                self.data_parts[iter_ts].yielded = True
+
+                if self.unique_output_flag and self.lookback_count > 0:
+                    # evict chunks that have fallen out of the lookback window
+                    oldest_keep = keys[-1]
+                    for old_key in [k for k in self.data_parts if k < oldest_keep]:
+                        if self.move_source_on_completion:
+                            self.archive_files += self.data_parts[old_key].files
+                        del self.data_parts[old_key]
+                else:
+                    # no lookback needed — delete immediately after yield
+                    if self.move_source_on_completion:
+                        self.archive_files += self.data_parts[iter_ts].files
+                    del self.data_parts[iter_ts]
