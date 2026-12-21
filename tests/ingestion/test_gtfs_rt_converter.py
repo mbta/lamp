@@ -48,14 +48,22 @@ def create_mock_upload_file(tmp_path: Path) -> Callable[[str, str, Optional[dict
 def gtfs_rt_factory(
     schema: type[FeedMessage], dy_gen: dy.random.Generator, timestamp: datetime
 ) -> dy.DataFrame[FeedMessage]:
-    """Generate a GTFS-RT dataframe with a specified timestamp."""
-    df = schema.sample(
+    """Generate a GTFS-RT message with unique entity IDs within its timestamp."""
+    entities = (
+        schema.entity.sample(dy_gen)
+        .explode()
+        .to_frame("entity")
+        .select(pl.col("entity").struct.with_fields(id=pl.int_range(pl.len()).cast(pl.String)))
+        .get_column("entity")
+        .implode()
+    )
+    return schema.sample(
+        generator=dy_gen,
         overrides={
             "header": {"timestamp": timestamp.timestamp(), "gtfs_realtime_version": "2.0", "incrementality": 0},
-            "entity": schema.entity.sample(dy_gen),
-        }
+            "entity": entities,
+        },
     )
-    return df
 
 
 def unnest_all_structs(table: pl.DataFrame) -> pl.DataFrame:
@@ -292,12 +300,9 @@ def test_file_conversion(
     expected_converter = GtfsRtConverter(expected_config, metadata_queue=Queue())
     timestamp = datetime(2024, 1, 1, tzinfo=ZoneInfo("America/New_York"))
 
-    df = expected_converter.detail.record_schema.sample(
-        overrides={
-            "header": {"timestamp": timestamp.timestamp(), "gtfs_realtime_version": "2.0", "incrementality": 0},
-            "entity": expected_converter.detail.record_schema.entity.sample(dy_gen),
-        }
-    )
+    schema = expected_converter.detail.record_schema
+    assert schema is not None
+    df = gtfs_rt_factory(schema, dy_gen, timestamp)
 
     incoming_file = tmp_path / (timestamp.isoformat() + filepath_stub + ".json.gz")
 
