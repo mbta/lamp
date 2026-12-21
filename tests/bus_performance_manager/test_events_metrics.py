@@ -25,7 +25,7 @@ from lamp_py.bus_performance_manager.events_metrics import BusPerformanceMetrics
             "end",
             datetime(2000, 1, 1, 2),
             None,
-            None,
+            3600,
             pytest.raises(ValidationError, match="has_arrival_dt"),
         ),
         (
@@ -54,7 +54,10 @@ def test_dy_final_stop_has_arrival_dt(
     df = BusPerformanceMetrics.sample(
         num_rows=3,
         generator=dy_gen,
-        overrides={"stop_arrival_dt": [datetime(2000, 1, 1), datetime(2000, 1, 1, 1), stop_arrival_dt]},
+        overrides={
+            "stop_arrival_dt": [datetime(2000, 1, 1), datetime(2000, 1, 1, 1), stop_arrival_dt],
+            "stop_departure_dt": [None, None, None],
+        },
     ).with_columns(
         trip_id=pl.lit("1"),
         tm_pullout_id=pl.lit("0"),

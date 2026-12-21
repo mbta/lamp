@@ -21,36 +21,6 @@ from lamp_py.performance_manager.gtfs_utils import BOSTON_TZ_ZONEINFO
 from tests.test_resources import springboard_dir
 
 
-def realistic_alerts(dy_gen: dy.random.Generator, n: int = 2) -> pl.DataFrame:
-    """Override the random generator to produce realistic `TranslatedString`s."""
-    translation_sample = dy.List(
-        dy.Struct(
-            inner={
-                "text": dy.String(min_length=1),
-                "language": dy.Enum(categories=["en", "es", "fr"]),
-            },
-        ),
-        nullable=True,
-    ).sample(dy_gen, n)
-    id_sample = dy.UInt32(primary_key=True).sample(dy_gen, n).cast(pl.String)
-
-    df = AlertsTable.sample(
-        generator=dy_gen,
-        overrides={
-            "id": id_sample,
-            "alert.header_text.translation": translation_sample,
-            "alert.description_text.translation": translation_sample,
-            "alert.service_effect_text.translation": translation_sample,
-            "alert.timeframe_text.translation": translation_sample,
-            "alert.recurrence_text.translation": translation_sample,
-            "alert.cause_detail.translation": translation_sample,
-            "alert.effect_detail.translation": translation_sample,
-        },
-    )
-
-    return df
-
-
 @pytest.mark.parametrize(
     ["old_column", "new_column"],
     [
@@ -64,39 +34,38 @@ def realistic_alerts(dy_gen: dy.random.Generator, n: int = 2) -> pl.DataFrame:
     ],
 )
 def test_transform_translations(dy_gen: dy.random.Generator, tmp_path: Path, old_column: str, new_column: str) -> None:
-    """
-    Test that translation transformations work as expected
-    """
-    # arrange
+    """Select English text and preserve the detail fallback when English is missing."""
+    text = dy.String(min_length=1).sample(dy_gen).item()
+    english, spanish = f"English: {text}", f"Spanish: {text}"
+    translations = pl.Series(
+        [
+            [{"text": spanish, "language": "es"}, {"text": english, "language": "en"}],
+            [{"text": spanish, "language": "es"}],
+            None,
+        ],
+        dtype=AlertsTable.to_polars_schema()[f"alert.{old_column}"],
+    )
+    fallback = "Legacy detail"
     alerts_path = tmp_path / "alerts.parquet"
-    realistic_alerts(dy_gen).write_parquet(alerts_path)
+    AlertsTable.sample(
+        generator=dy_gen,
+        overrides={
+            "id": ["1", "2", "3"],
+            f"alert.{old_column}": translations,
+            "alert.cause_detail": fallback,
+            "alert.effect_detail": fallback,
+        },
+    ).write_parquet(alerts_path)
     extracted_alerts = extract_alerts(
         [alerts_path.as_posix()],
         existing_id_timestamp_pairs=pandas.DataFrame(columns=["id", "last_modified_timestamp"]),
     )
 
-    # act
     alerts_processed = transform_translations(extracted_alerts)
 
-    # assert that column names have been updated as expected
+    missing_english = fallback if new_column in {"cause_detail", "effect_detail"} else None
     assert old_column not in alerts_processed.columns
-    assert new_column in alerts_processed.columns
-
-    # assert that all of the english text is processed as a translation
-    raw_en_translations = (
-        pl.from_pandas(extracted_alerts)
-        .select(
-            "id",
-            translation=pl.col(old_column)
-            .list.filter(pl.element().struct.field("language") == "en")
-            .list.first()
-            .struct.field("text"),
-        )
-        .filter(pl.col("translation").is_not_null())
-    )
-    processed_translations = pl.from_pandas(alerts_processed).select("id", translation=pl.col(new_column))
-
-    assert 0 == raw_en_translations.join(processed_translations, how="anti", on=["id", "translation"]).height
+    assert alerts_processed.sort_values("id")[new_column].tolist() == [english, missing_english, missing_english]
 
 
 def generate_sample_timestamps(start_ts: int, end_ts: int) -> pandas.DataFrame:
