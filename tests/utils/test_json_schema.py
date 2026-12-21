@@ -7,7 +7,7 @@ import pytest
 from jsonschema.exceptions import SchemaError
 from referencing.exceptions import Unresolvable
 
-from lamp_py.utils.json_schema import SchemaBundle
+from lamp_py.utils.schema_tools.json_schema import SchemaBundle
 
 
 def test_full_validator_resolves_local_mbta_schemas(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
