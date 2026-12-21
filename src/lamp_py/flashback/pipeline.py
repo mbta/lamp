@@ -10,6 +10,7 @@ from lamp_py.aws.ecs import handle_ecs_sigterm
 from lamp_py.flashback.events import StopEvents, unnest_vehicle_positions, update_records
 from lamp_py.flashback.io import get_remote_events, get_vehicle_positions, write_stop_events
 from lamp_py.runtime_utils.env_validation import validate_environment
+from lamp_py.runtime_utils.logging_config import configure_logging
 from lamp_py.runtime_utils.process_logger import ProcessLogger
 
 
@@ -42,6 +43,7 @@ async def flashback(
 
 def pipeline() -> None:
     """Entry point for flashback stop events pipeline."""
+    configure_logging()
     process_logger = ProcessLogger("main")
     process_logger.log_start()
 
