@@ -4,6 +4,8 @@ import logging
 from alembic.config import Config
 from alembic import command
 
+from lamp_py.runtime_utils.logging_config import configure_logging
+
 
 def get_alembic_config(db_name: str) -> Config:
     """
@@ -35,17 +37,20 @@ def alembic_upgrade_to_head(db_name: str) -> None:
     """
     upgrade db_name to head revision
     """
-    # load alembic configuation for db_name
     alembic_cfg = get_alembic_config(db_name)
-
-    command.upgrade(alembic_cfg, revision="head")
+    try:
+        command.upgrade(alembic_cfg, revision="head")
+    finally:
+        # Alembic's fileConfig replaces the root handler even when migration fails.
+        configure_logging()
 
 
 def alembic_downgrade_to_base(db_name: str) -> None:
     """
     downgrade db_name to base revision
     """
-    # load alembic configuation for db_name
     alembic_cfg = get_alembic_config(db_name)
-
-    command.downgrade(alembic_cfg, revision="base")
+    try:
+        command.downgrade(alembic_cfg, revision="base")
+    finally:
+        configure_logging()
