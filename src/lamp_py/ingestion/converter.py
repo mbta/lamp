@@ -116,6 +116,10 @@ class Converter(ABC):
         """add files to this converter"""
         self.files += files
 
+    def reset_files(self) -> None:
+        """remove files from this converter"""
+        self.files = []
+
     def send_metadata(self, written_file: str) -> None:
         """send metadata path to rds writer process"""
         self.metadata_queue.put(written_file)
@@ -123,6 +127,6 @@ class Converter(ABC):
     @abstractmethod
     def convert(self) -> None:
         """
-        convert files to pyarrow tables, write them to s3 as parquete, and move
+        Convert files to pyarrow tables, write them to s3 as parquete, and move
         files from incoming to archive (or error)
         """
