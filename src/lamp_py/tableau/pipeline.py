@@ -2,6 +2,7 @@ import os
 from typing import List
 
 from lamp_py.runtime_utils.env_validation import validate_environment
+from lamp_py.runtime_utils.logging_config import configure_logging
 
 from lamp_py.tableau.hyper import HyperJob
 from lamp_py.tableau.jobs.lamp_jobs import (
@@ -71,6 +72,7 @@ def start_hyper_updates() -> None:
     """Run all HyperFile Update Jobs
     called on cron defined in terraform-aws-mbta-lamp/main.tf:525
     """
+    configure_logging()
     # configure the environment
     os.environ["SERVICE_NAME"] = "tableau_hyper_update"
 

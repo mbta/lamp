@@ -7,6 +7,7 @@ from lamp_py.aws.ecs import check_for_parallel_tasks
 from lamp_py.ingestion_tm.ingest import ingest_tables
 from lamp_py.ingestion_tm.schema_probe import probe_v29_schema
 from lamp_py.runtime_utils.env_validation import validate_environment
+from lamp_py.runtime_utils.logging_config import configure_logging
 from lamp_py.runtime_utils.process_logger import ProcessLogger
 
 logging.getLogger().setLevel("INFO")
@@ -15,6 +16,7 @@ DESCRIPTION = """Entry Point For TM Ingestion Scripts"""
 
 def start() -> None:
     """configure and start the transitmaster ingestion process"""
+    configure_logging()
     # configure the environment
     os.environ["SERVICE_NAME"] = "ingestion_tm"
 

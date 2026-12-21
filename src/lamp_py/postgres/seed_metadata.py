@@ -13,6 +13,7 @@ from lamp_py.runtime_utils.alembic_migration import (
     alembic_upgrade_to_head,
     alembic_downgrade_to_base,
 )
+from lamp_py.runtime_utils.logging_config import configure_logging
 
 from .rail_performance_manager_schema import (
     VehicleEvents,
@@ -84,6 +85,7 @@ def reset_rpm(parsed_args: argparse.Namespace) -> None:
 
 def run() -> None:
     """Run The RDS Interaction Script"""
+    configure_logging()
     parsed_args = parse_args(sys.argv[1:])
 
     reset_rpm(parsed_args)

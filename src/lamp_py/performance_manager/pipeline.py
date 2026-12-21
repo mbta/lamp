@@ -14,6 +14,7 @@ from lamp_py.postgres.postgres_utils import DatabaseIndex, DatabaseManager
 from lamp_py.publishing.performancedata import publish_performance_index
 from lamp_py.runtime_utils.alembic_migration import alembic_upgrade_to_head
 from lamp_py.runtime_utils.env_validation import validate_environment
+from lamp_py.runtime_utils.logging_config import configure_logging
 from lamp_py.runtime_utils.process_logger import ProcessLogger
 from lamp_py.tableau.hyper import HyperJob
 from lamp_py.tableau.pipeline import PERFORMANCE_MANAGER_JOBS
@@ -114,6 +115,7 @@ def main(args: argparse.Namespace) -> None:
 
 def start() -> None:
     """configure and start the performance manager process"""
+    configure_logging()
     # parse arguments from the command line
     parsed_args = parse_args(sys.argv[1:])
 
