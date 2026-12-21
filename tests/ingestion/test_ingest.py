@@ -8,10 +8,28 @@ import pytest
 
 from lamp_py.ingestion.converter import ConfigType
 from lamp_py.runtime_utils.lamp_exception import NoImplException
-from lamp_py.runtime_utils.lamp_exception import IgnoreIngestion
 from lamp_py.ingestion.convert_gtfs_rt import GtfsRtConverter
+from lamp_py.ingestion import ingest_gtfs
 
 TEST_FILE_DIR = os.path.join(os.path.dirname(__file__), "test_files")
+
+
+def test_ingest_s3_files_stops_after_setup_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Log the original error without continuing to uninitialized converters or marking success."""
+    monkeypatch.setattr(ingest_gtfs, "file_list_from_s3", lambda **kwargs: ["bad-filename"])
+
+    def fail_grouping(files: list[str]) -> None:
+        raise ValueError("bad filename")
+
+    monkeypatch.setattr(ingest_gtfs, "group_sort_file_list", fail_grouping)
+    ingest_gtfs.ingest_s3_files(Queue())
+
+    errors = [record for record in caplog.records if "status=failed" in record.message]
+    assert errors[0].exc_info is not None
+    assert isinstance(errors[0].exc_info[1], ValueError)
+    assert "status=complete" not in caplog.text
 
 
 def test_each_config_type() -> None:

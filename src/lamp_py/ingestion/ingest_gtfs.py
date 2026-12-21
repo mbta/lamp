@@ -106,6 +106,7 @@ def ingest_s3_files(metadata_queue: Queue[Optional[str]], bucket_filter: str = L
 
     except Exception as exception:
         logger.log_failure(exception)
+        return
 
     # The remaining converters can be run in parallel
     #
