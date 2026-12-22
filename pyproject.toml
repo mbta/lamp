@@ -19,6 +19,7 @@ transit_master_ingestion = 'lamp_py.ingestion_tm.pipeline:start'
 ad_hoc = 'lamp_py.ad_hoc.pipeline:start'
 lightswitch = 'lamp_py.publishing.lightswitch:pipeline'
 flashback = 'lamp_py.flashback.pipeline:pipeline'
+cloudevents = 'lamp_py.cloudevents.pipeline:start'
 
 [tool.poetry.dependencies]
 python = "^3.12"
@@ -40,6 +41,7 @@ dataframely = "^2.7"
 polars = "^1.39"
 jsonschema = {version = '^4.25', extras = ['format']}
 referencing = '^0.37'
+deltalake = "^1.2"
 
 [tool.poetry.group.tableau]
 optional = false
