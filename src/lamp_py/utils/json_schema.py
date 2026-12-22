@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlsplit
@@ -28,8 +27,6 @@ class SchemaBundle:
             resolved_path = self._local_path(path)
             document = json.loads(path.read_bytes())
             Draft202012Validator.check_schema(document)
-            if isinstance(document, dict) and document.get("$id", "").startswith("https://github.com/mbta/schemas/"):
-                _normalize_mbta_root_refs(document)
             resource = Resource.from_contents(document, default_specification=DRAFT202012)
             registry = registry.with_resource(path.as_uri(), resource)
             if (identifier := resource.id()) and urlsplit(identifier).scheme:
@@ -66,32 +63,3 @@ class SchemaBundle:
             format_checker=FormatChecker(),
             _resolver=self._registry.resolver(urljoin(path.as_uri(), identifier)),
         )
-
-
-def _normalize_mbta_root_refs(schema: object) -> None:
-    """Accept MBTA's legacy '#/' root references without modifying the upstream files."""
-    if not isinstance(schema, dict):
-        return
-    reference = schema.get("$ref")
-    if isinstance(reference, str) and reference.endswith("#/"):
-        logging.warning("Normalizing MBTA schema root reference %s to %s", reference, reference[:-1])
-        schema["$ref"] = reference[:-1]
-    for keyword in ("properties", "$defs", "definitions", "patternProperties", "dependentSchemas"):
-        for child in schema.get(keyword, {}).values():
-            _normalize_mbta_root_refs(child)
-    for keyword in ("allOf", "anyOf", "oneOf", "prefixItems"):
-        for child in schema.get(keyword, []):
-            _normalize_mbta_root_refs(child)
-    for keyword in (
-        "items",
-        "additionalProperties",
-        "propertyNames",
-        "unevaluatedItems",
-        "unevaluatedProperties",
-        "not",
-        "if",
-        "then",
-        "else",
-        "contains",
-    ):
-        _normalize_mbta_root_refs(schema.get(keyword))

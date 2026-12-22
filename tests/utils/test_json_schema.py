@@ -10,17 +10,16 @@ from referencing.exceptions import Unresolvable
 from lamp_py.utils.json_schema import SchemaBundle
 
 
-def test_full_validator_resolves_local_mbta_schemas(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_full_validator_resolves_local_schemas(tmp_path: Path) -> None:
     """Keep all mutually exclusive schema alternatives and enforce formats in referenced schemas."""
-    base_uri = "https://github.com/mbta/schemas/blob/main/schemas/"
+    base_uri = "https://example.com/schemas/"
     date_schema = {"$id": base_uri + "date.json", "type": "string", "format": "date"}
     (tmp_path / "date.json").write_text(json.dumps(date_schema))
     (tmp_path / "count.json").write_text(json.dumps({"$id": base_uri + "count.json", "type": "integer"}))
     top_level_schema = tmp_path / "top_level_schema.json"
-    original = json.dumps(
-        {"$id": base_uri + top_level_schema.name, "oneOf": [{"$ref": "date.json#/"}, {"$ref": "count.json"}]}
+    top_level_schema.write_text(
+        json.dumps({"$id": base_uri + top_level_schema.name, "oneOf": [{"$ref": "date.json#"}, {"$ref": "count.json"}]})
     )
-    top_level_schema.write_text(original)
 
     bundle = SchemaBundle(tmp_path)
     validator = bundle.validator(top_level_schema.name)
@@ -28,12 +27,26 @@ def test_full_validator_resolves_local_mbta_schemas(tmp_path: Path, caplog: pyte
     assert validator.is_valid(123)
     assert not validator.is_valid("2026-02-30")
     assert not validator.is_valid(False)
-    assert "Normalizing MBTA schema root reference date.json#/ to date.json#" in caplog.text
-    assert top_level_schema.read_text() == original
-
     document, resolver = bundle.schema_context(top_level_schema.name)
     assert document == validator.schema
     assert resolver.lookup("date.json#").contents == date_schema
+
+
+def test_empty_name_pointer_is_not_a_root_reference(tmp_path: Path) -> None:
+    """Resolve '#/' to the empty-name member, including for MBTA schema identifiers."""
+    event = {"$id": "https://github.com/mbta/schemas/event.json", "$ref": "value.json#/"}
+    (tmp_path / "event.json").write_text(json.dumps(event))
+    (tmp_path / "value.json").write_text(
+        json.dumps({"$id": "https://github.com/mbta/schemas/value.json", "type": "integer", "": {"type": "string"}})
+    )
+    bundle = SchemaBundle(tmp_path)
+
+    document, resolver = bundle.schema_context("event.json")
+    assert document == event
+    assert resolver.lookup("value.json#/").contents == {"type": "string"}
+    validator = bundle.validator("event.json")
+    assert validator.is_valid("value")
+    assert not validator.is_valid(123)
 
 
 @pytest.mark.parametrize(
