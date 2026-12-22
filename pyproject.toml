@@ -38,6 +38,8 @@ duckdb = "^1.4.2"
 aiohttp = "^3.13.3"
 dataframely = "^2.7"
 polars = "^1.39"
+jsonschema = {version = '^4.25', extras = ['format']}
+referencing = '^0.37'
 
 [tool.poetry.group.tableau]
 optional = false
