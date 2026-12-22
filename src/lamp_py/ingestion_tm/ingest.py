@@ -44,11 +44,11 @@ def get_ingestion_jobs() -> List[TMExport]:
     ]
 
 
-def ingest_tables(host: str) -> None:
+def ingest_tables(host: str, port: int) -> None:
     """
     ingest tables from transmaster database
     """
-    tm_db = MSSQLManager(host=host, verbose=True)
+    tm_db = MSSQLManager(host=host, port=port, verbose=True)
     jobs: List[TMExport] = get_ingestion_jobs()
 
     for job in jobs:

@@ -53,17 +53,17 @@ def probe_table(db: MSSQLManager, job: TMExport) -> bool:
         return False
 
 
-def probe_v29_schema(host: str) -> None:
+def probe_v29_schema(host: str, port: int) -> None:
     """
     Log v29 column names and types, checking required legacy column names.
 
     Data types and extra columns are logged but not compared yet.
     """
-    logger = ProcessLogger("tm_v29_schema_probe", host=host)
+    logger = ProcessLogger("tm_v29_schema_probe", host=host, port=port)
     logger.log_start()
     try:
         jobs: List[TMExport] = get_ingestion_jobs()
-        db = MSSQLManager(host=host)
+        db = MSSQLManager(host=host, port=port)
     except Exception as exception:
         logger.log_warning(exception)
         return
