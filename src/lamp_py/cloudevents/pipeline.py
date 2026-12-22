@@ -283,16 +283,23 @@ class Ingestion:
 def start() -> None:
     """CLI entry point for scheduled one-shot runs or a long-running ECS service."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--config", type=Path, help="Override the packaged ${ENVIRONMENT}_config.json")
     parser.add_argument("--once", action="store_true", help="Process currently visible objects and exit")
     args = parser.parse_args()
+    config_path = args.config
+    if config_path is None:
+        environment = os.getenv("ENVIRONMENT")
+        if not environment:
+            parser.error("set ENVIRONMENT or provide --config")
+        config_path = Path(__file__).resolve().with_name(f"{environment}_config.json")
+
     os.environ["SERVICE_NAME"] = "event_ingestion"
     signal.signal(signal.SIGTERM, handle_ecs_sigterm)
     logging.getLogger().setLevel(logging.INFO)
     log = ProcessLogger("event_ingestion")
     log.log_start()
     try:
-        config = load_config(args.config)
+        config = load_config(config_path)
         ingestion = Ingestion(config)
         while True:
             check_for_sigterm()

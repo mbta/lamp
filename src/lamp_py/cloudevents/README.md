@@ -8,28 +8,34 @@ It is independent of the existing GTFS/Glides ingestion pipeline.
 
 ## Configuration and running
 
-Set `schema_dir` to the source of the upstream `schemas/` directory from a pinned
-repository revision. For ECS, use an immutable S3 prefix such as
-`s3://schema-bucket/releases/<commit>/schemas/`. For local testing, use a local
-directory such as `./schemas` (relative to the config file). At startup, the service
-stages JSON files under `/tmp/lamp-event-ingestion-schemas`, preserves their relative
-paths, and removes that run's snapshot after loading and compiling the schemas
-in memory. Schemas are not refreshed during a run. S3 staging requires
-`s3:ListBucket` and `s3:GetObject` access to the schema source.
+When `schema_dir` is omitted, the service loads schemas from `/lamp/schemas`,
+where the Docker image packages the `schemas/` directory from
+[mbta/schemas](https://github.com/mbta/schemas). The revision is chosen at build
+time with `--build-arg SCHEMAS_REF=<branch|tag|commit>` (default `main`); pin it to a
+commit for reproducible builds. For local testing, set `schema_dir` to an absolute
+directory path or one relative to the config file. S3 schema paths are not
+supported. At startup, the service stages JSON files under
+`/tmp/lamp-event-ingestion-schemas`, preserves their relative paths, and removes
+that run's snapshot after loading and compiling the schemas in memory. Schemas
+are not refreshed during a run.
 
 There is no separate ingestion schema, column mapping, or output-type override.
 The service does not fetch external `$ref` or event-provided `dataschema` URLs.
 Existing Delta tables must match the configured schema and partitioning.
 
 ```sh
-poetry run event_ingestion --config /path/to/config.json --once
-poetry run event_ingestion --config /path/to/config.json
+poetry run cloudevents
+poetry run cloudevents --config /path/to/config.json --once
 ```
 
-The first command makes one pass over the incoming prefixes and exits.
-The second polls every `poll_seconds` (default 60). SIGTERM is checked between
-objects and during polling waits. The existing LAMP Docker image contains this
-entry point; provide the configuration file to the container.
+ECS sets `ENVIRONMENT` to `staging` or `prod`. Without `--config`, the command
+loads `staging_config.json` or `prod_config.json` from the `cloudevents` package
+directory, regardless of the working directory. Use `--config` to supply another
+file without setting `ENVIRONMENT`.
+
+By default, the service polls every `poll_seconds` (default 60). With `--once`, it
+makes one pass over the incoming prefixes and exits. SIGTERM is checked between
+objects and during polling waits.
 
 [`example.json`](example.json) illustrates RailDS ingestion. Replace the placeholder
 buckets and prefixes with the actual input, archive, error, and output locations. This draft
@@ -77,12 +83,10 @@ An umbrella schema such as `com.mbta.railds.json` is specialized using its event
 the **data payload**, whereas its umbrella describes the complete CloudEvent.
 Use the umbrella filename rather than treating a payload schema as an event schema.
 
-Some upstream MBTA schemas use `file.json#/` to mean a document root. This is not
-standard JSON Pointer root syntax (`file.json#`). The loader logs and normalizes
-that legacy spelling in memory for MBTA schema documents only; the upstream files
-are not modified. Ingestion uses the shared `lamp_py.utils.schema_tools` utilities
-for schema loading and Arrow conversion. The `cloudevents` package defines
-the CloudEvent row layout.
+References to a document root must use `file.json` or `file.json#`, not
+`file.json#/`. Ingestion uses the shared `lamp_py.utils.schema_tools` utilities for
+schema loading and Arrow conversion. The `cloudevents` package defines the
+CloudEvent row layout.
 
 Primitive schema types map to Boolean, int64, float64, string, date, and UTC
 microsecond timestamp columns. `const` and `enum` values also supply explicit

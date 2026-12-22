@@ -10,17 +10,15 @@ from referencing.exceptions import Unresolvable
 from lamp_py.utils.schema_tools.json_schema import SchemaBundle
 
 
-def test_full_validator_resolves_local_mbta_schemas(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_full_validator_resolves_local_mbta_schemas(tmp_path: Path) -> None:
     """Keep all mutually exclusive schema alternatives and enforce formats in referenced schemas."""
     base_uri = "https://github.com/mbta/schemas/blob/main/schemas/"
     date_schema = {"$id": base_uri + "date.json", "type": "string", "format": "date"}
     (tmp_path / "date.json").write_text(json.dumps(date_schema))
     (tmp_path / "count.json").write_text(json.dumps({"$id": base_uri + "count.json", "type": "integer"}))
     top_level_schema = tmp_path / "top_level_schema.json"
-    original = json.dumps(
-        {"$id": base_uri + top_level_schema.name, "oneOf": [{"$ref": "date.json#/"}, {"$ref": "count.json"}]}
-    )
-    top_level_schema.write_text(original)
+    schema = {"$id": base_uri + top_level_schema.name, "oneOf": [{"$ref": "date.json#"}, {"$ref": "count.json"}]}
+    top_level_schema.write_text(json.dumps(schema))
 
     bundle = SchemaBundle(tmp_path)
     validator = bundle.validator(top_level_schema.name)
@@ -28,11 +26,9 @@ def test_full_validator_resolves_local_mbta_schemas(tmp_path: Path, caplog: pyte
     assert validator.is_valid(123)
     assert not validator.is_valid("2026-02-30")
     assert not validator.is_valid(False)
-    assert "Normalizing MBTA schema root reference date.json#/ to date.json#" in caplog.text
-    assert top_level_schema.read_text() == original
 
     document, resolver = bundle.schema_context(top_level_schema.name)
-    assert document == validator.schema
+    assert document == validator.schema == schema
     assert resolver.lookup("date.json#").contents == date_schema
 
 

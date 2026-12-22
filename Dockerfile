@@ -63,3 +63,11 @@ ARG VERSION="v0.0.0-unknown"
 RUN echo "VERSION = '${VERSION}'" > src/lamp_py/__version__.py
 
 RUN poetry install --only main --no-interaction --no-ansi -v
+
+# Package the mbta/schemas JSON Schema files used by the cloudevents pipeline.
+# SCHEMAS_REF may be a branch, tag or commit; pin it to a commit for reproducible builds.
+ARG SCHEMAS_REF="main"
+RUN mkdir -p /lamp/schemas \
+    && curl -fsSL "https://github.com/mbta/schemas/archive/${SCHEMAS_REF}.tar.gz" \
+    | tar -xz --strip-components=2 -C /lamp/schemas --wildcards '*/schemas/*' \
+    && test -n "$(find /lamp/schemas -name '*.json' -print -quit)"
