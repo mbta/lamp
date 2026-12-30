@@ -131,7 +131,16 @@ poetry run marimo edit
 The LAMP ingestion application has a Microsoft SQL Server datasource. To query the Microsoft SQL Server, on Linux, two pre-requisites are required.
 
 1. Install the [Mirosoft ODBC 18 driver for SQL Server](https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/installing-the-microsoft-odbc-driver-for-sql-server).
-    a. For [Mac](https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/install-microsoft-odbc-driver-sql-server-macos)
+    1. For [Mac](https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/install-microsoft-odbc-driver-sql-server-macos)
+        1. Run ```brew tap```
+            ```zsh
+            brew tap microsoft/mssql-release https://github.com/Microsoft/homebrew-mssql-release
+            ```
+        2. `brew update`
+        3. Then, `brew install` for the ODBC and sql tools: 
+            ```zsh
+            HOMEBREW_ACCEPT_EULA=Y brew install msodbcsql18 mssql-tools18
+            ```
 2. Configure `openssl` to allow TLS V1.0 connections.
 
 ## Environmental Variables
