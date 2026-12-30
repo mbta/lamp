@@ -36,7 +36,7 @@ types-pytz = ">=2024.1.0.20240203,<2027.0.0.0"
 pyodbc = "^5.2.0"
 duckdb = "^1.4.2"
 aiohttp = "^3.13.3"
-dataframely = "^2.7"
+dataframely = "~2.7"
 polars = "^1.39"
 
 [tool.poetry.group.tableau]
