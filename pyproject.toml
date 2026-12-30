@@ -43,7 +43,7 @@ polars = "^1.39"
 optional = false
 
 [tool.poetry.group.tableau.dependencies]
-tableauhyperapi = "^0.0.21408"
+tableauhyperapi = "^0.0.27579"
 tableauserverclient = "0.30"
 
 [tool.poetry.group.investigation]

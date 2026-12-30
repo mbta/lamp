@@ -4172,19 +4172,20 @@ full = ["httpx (>=0.27.0,<0.29.0)", "httpx2 (>=2.0.0)", "itsdangerous", "jinja2"
 
 [[package]]
 name = "tableauhyperapi"
-version = "0.0.21408"
+version = "0.0.27579"
 description = "Hyper API for Python"
 optional = false
 python-versions = ">=3.6"
 files = [
-    {file = "tableauhyperapi-0.0.21408-py3-none-macosx_10_11_x86_64.whl", hash = "sha256:87016cc3e39382d9112f9ff9f996d662bc0fa1ae4cb3f01649952fce271f0b39"},
-    {file = "tableauhyperapi-0.0.21408-py3-none-macosx_13_0_arm64.whl", hash = "sha256:a724c5081be75545ebe9d264d4aab7bc6a60ee80675879306409fa13da19b363"},
-    {file = "tableauhyperapi-0.0.21408-py3-none-manylinux2014_x86_64.whl", hash = "sha256:7a2594ca0fb7e0792c95f477bccd72d3ee8f9849d359f57e574e9be359d8cfd7"},
-    {file = "tableauhyperapi-0.0.21408-py3-none-win_amd64.whl", hash = "sha256:cc911faa5698bf23ab7f17aefc2d738962cca9dce6c212e6b9102afb24409bb8"},
+    {file = "tableauhyperapi-0.0.27579-py3-none-macosx_10_11_x86_64.whl", hash = "sha256:28f7277f91a9d00d47b305ab6c1ff356557741276dbf1e93ba51f5b64e21597c"},
+    {file = "tableauhyperapi-0.0.27579-py3-none-macosx_13_0_arm64.whl", hash = "sha256:1b43ca0a462c91d803791a0a9ddc2c3d579f773a6b8d2440daa10588fa2a9c4f"},
+    {file = "tableauhyperapi-0.0.27579-py3-none-manylinux2014_aarch64.whl", hash = "sha256:6290ab6d50672365f29940d302e2a21f13ca2b1c618e5cede219467b96910500"},
+    {file = "tableauhyperapi-0.0.27579-py3-none-manylinux2014_x86_64.whl", hash = "sha256:a755a7e016714b84c7fb1cebaad65ed0a487653e784de0323fe69cc3dd20ee10"},
+    {file = "tableauhyperapi-0.0.27579-py3-none-win_amd64.whl", hash = "sha256:90e62a64cd1d9004a0cc6595bb4c460dbba2ab9ddb6de994579a82c293f210ba"},
 ]
 
 [package.dependencies]
-cffi = ">=1.12.2,<1.14.3 || >1.14.3,<2"
+cffi = ">=1.12.2,<1.14.3 || >1.14.3"
 
 [[package]]
 name = "tableauserverclient"
@@ -4760,4 +4761,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.0"
 python-versions = "^3.12"
-content-hash = "a7a789a801fec26411008936a2011c81d9cd124e10f9da9fbb8f490f1c23abc7"
+content-hash = "3d8853f0b82ffed11d734cb8bc5d3fa757bcc4614b5ad2d19e241063fc2308e3"
