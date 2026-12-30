@@ -102,7 +102,7 @@ python runners/run_query_s3_with_date_range.py
 ### Seed Metadata (optional)
 
 ```zsh
-docker-compose up seed_metadata
+docker compose up seed_metadata
 ```
 
 ## Setting up for development in Notebooks

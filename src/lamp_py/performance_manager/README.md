@@ -296,12 +296,12 @@ The [docker-compose.yml](../../../docker-compose.yml) file, found in the project
 
 To build application images run the following in the project root directory:
 ```sh
-docker-compose build
+docker compose build
 ```
 
 To seed the local PostgreSQL database with AWS S3 objects paths, add selected parameters to `ENTRYPOINT` for the `seed_metadata` application in [docker-compose.yml](../../../docker-compose.yml) and run the following in the project root directory:
 ```sh
-docker-compose up seed_metadata
+docker compose up seed_metadata
 ```
 ### `seed_metadata` Parameters:
 * `--clear-rt` (reset Real-Time RDS tables, leaving GTFS Static tables intact)
@@ -310,6 +310,6 @@ docker-compose up seed_metadata
 
 To start a local version of the performance manager application run the following in the project root directory:
 ```sh
-docker-compose up performance_manager
+docker compose up performance_manager
 ```
 The performance manager application will chronologically process any un-processed S3 object paths contained in the `metadata_log` table of the metadata RDS.
