@@ -41,7 +41,7 @@ def fixture_duckdb_con(
     ids=["empty-partition-strategy", "nested-partition-strategy", "invalid-location"],
 )
 def test_build_view(
-    duckdb_con: duckdb.DuckDBPyConnection, partition_strategy: str, data_location: S3Location, result: pytest.RaisesExc
+    duckdb_con: duckdb.DuckDBPyConnection, partition_strategy: str, data_location: S3Location, result: bool
 ) -> None:
     """It gracefully creates the view using the specified partition strategy, and replaces periods with underscores in column names"""
     assert result == build_view(duckdb_con, "test", data_location, partition_strategy)
