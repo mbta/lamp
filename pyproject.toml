@@ -22,7 +22,7 @@ flashback = 'lamp_py.flashback.pipeline:pipeline'
 
 [tool.poetry.dependencies]
 python = "^3.12"
-SQLAlchemy = "^2.0.30"
+SQLAlchemy = ">=2.0,<2.1"
 pyarrow = "^21.0"
 cffi = "^1.17.0"
 boto3 = "^1.35.2"
@@ -36,14 +36,14 @@ types-pytz = ">=2024.1.0.20240203,<2027.0.0.0"
 pyodbc = "^5.2.0"
 duckdb = "^1.4.2"
 aiohttp = "^3.13.3"
-dataframely = "^2.7"
+dataframely = "~2.7"
 polars = "^1.39"
 
 [tool.poetry.group.tableau]
 optional = false
 
 [tool.poetry.group.tableau.dependencies]
-tableauhyperapi = "^0.0.21408"
+tableauhyperapi = "^0.0.27579"
 tableauserverclient = "0.30"
 
 [tool.poetry.group.investigation]

@@ -37,9 +37,25 @@ Install these dependencies from `brew` and follow the installation output for an
     1. Copy `.env.template` into `.env`
     2. [Hook](https://direnv.net/docs/hook.html) `direnv` into your shell
 - `docker`
+    - included with colima above, or:
+    - 
+        ```zsh
+        brew install docker
+        ```
 - `docker-compose`
+    - included with colima above, or:
+    - 
+        ```zsh
+        brew install docker-compose
+        ```
 - `postgresql`
+    ```zsh
+    brew install postgresql
+    ```
 - `unixodbc`
+   ```zsh
+    brew install unixodbc
+    ```
 
 ### GFTS-RT access (optional)
 
@@ -56,7 +72,7 @@ For AWS access, also install
 ## `poetry` configuration
 ```zsh
 poetry env use 3.12.3
-poetry env activate  
+poetry shell 
 poetry lock
 poetry install
 ```
@@ -68,10 +84,6 @@ If all this worked, you can run the following checks without errors.
 ```zsh
 # terminal 1
 colima start -f
-```
-```zsh
-# terminal 2
-docker-compose up seed_metadata
 ```
 
 2. Run tests
@@ -85,6 +97,12 @@ pytest -s
 3. Query a date range from s3
 ```zsh
 python runners/run_query_s3_with_date_range.py
+```
+
+### Seed Metadata (optional)
+
+```zsh
+docker compose up seed_metadata
 ```
 
 ## Setting up for development in Notebooks
@@ -113,6 +131,16 @@ poetry run marimo edit
 The LAMP ingestion application has a Microsoft SQL Server datasource. To query the Microsoft SQL Server, on Linux, two pre-requisites are required.
 
 1. Install the [Mirosoft ODBC 18 driver for SQL Server](https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/installing-the-microsoft-odbc-driver-for-sql-server).
+    1. For [Mac](https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/install-microsoft-odbc-driver-sql-server-macos)
+        1. Run ```brew tap```
+            ```zsh
+            brew tap microsoft/mssql-release https://github.com/Microsoft/homebrew-mssql-release
+            ```
+        2. `brew update`
+        3. Then, `brew install` for the ODBC and sql tools: 
+            ```zsh
+            HOMEBREW_ACCEPT_EULA=Y brew install msodbcsql18 mssql-tools18
+            ```
 2. Configure `openssl` to allow TLS V1.0 connections.
 
 ## Environmental Variables
