@@ -57,17 +57,76 @@ Install these dependencies from `brew` and follow the installation output for an
     brew install unixodbc
     ```
 
-### GFTS-RT access (optional)
+### AWS Access & AWS <-> Docker Setup
+
+For GFTS-RT access (optional): 
 
 In the base installation, LAMP provides access to performancedata.mbta.com.
-A fuller featureset is available by connecting to the MBTA's internal s3 storage.
-For AWS access, also install
-- `awscli`
-    ```zsh
-    aws configure
+A fuller featureset is available by connecting to the MBTA's internal S3 storage.
+
+Make sure to associate the AWS Account with the [Lamp Team User Group](https://github.com/mbta/devops/blob/627ab870f51b4bb9967f0f45efaee679e4a7d195/terraform/restricted/iam-user-groups.tf#L204-L213) found in the MBTA devops terraform repository.
+
+#### To set up AWS access for Docker containers:
+
+1. Install `awscli` (one of two ways)
+    1. official AWS install script: [AWS Docs](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html#getting-started-install-instructions)
+    2. brew: `brew install awscli`
+   
+2. Configure 1Password to store your AWS credentials
+    [Steps in Notion](https://app.notion.com/p/mbta-downtown-crossing/Storing-Access-Keys-Securely-in-1Password-b89310bc67784722a5a218500f34443d)
+
+3. Create a personal `.env.aws` file with AWS credentials, stored in the 1Password config
+    1. Set two environment variables based on the 1Password vault configuration:
     ```
-    will take you through an interactive CLI and store [your AWS Access Key credentials](https://docs.aws.amazon.com/IAM/latest/UserGuide/access-key-self-managed.html#Using_CreateAccessKey).
-    Associate the AWS Account with the [Lamp Team User Group](https://github.com/mbta/devops/blob/627ab870f51b4bb9967f0f45efaee679e4a7d195/terraform/restricted/iam-user-groups.tf#L204-L213) found in the MBTA devops terraform repository.
+    AWS_ACCESS_KEY_ID="op://${OP_VAULT_ID}$/${ITEM_NAME}/key_id"
+    AWS_SECRET_ACCESS_KEY="op://${OP_VAULT_ID}$/${ITEM_NAME}/secret_key"
+    ```
+
+    * `OP_VAULT_ID` = the 1Password vault UUID where the AWS credentials are stored
+        * right click on the Vault in the 1Password Desktop UI to get the Vault UUID
+    * `ITEM_NAME` = the name of the 1Password credential Item
+        * note: spaces are okay here
+    * `key_id` and `secret_key` -> the names of the fields within the 1Password 
+        * you may have given them different names when you set up the 1Password AWS credentials
+
+    2. Save the `.env.aws` to the 1Password CLI config directory:
+        * ex: `$HOME/.config/op`
+        ```zsh
+        mv .env.aws $HOME/.config/op
+        ```
+
+    Now you can pass AWS credentials to any process on the command line!
+    ```zsh
+    op run --env-file="$HOME/.config/op/.env.aws" -- <cmd>
+    ```
+
+4. Set up Docker Compose to receive AWS Credentials from 1Password
+    
+    General purpose command: `op run --env-file="$HOME/.config/op/.env.aws" -- docker compose <cmd>`
+    
+
+    1. Add alias to shell profile for shortcut (e.g. `~/.zshrc` file)
+
+        ```zsh
+        alias opdc='op run --env-file="$HOME/.config/op/.env.aws" -- docker compose'
+        ```
+
+        _Note: you can pick whatever shortcut name for the alias_
+
+    2. Source shell profile to pick up alias
+
+        ```zsh
+        source ~/.zshrc
+        ```
+
+    3. Use the alias where you would normally use `docker compose`:
+    
+        e.g. the command `docker compose up postgres`
+        becomes
+        ```
+        opdc up postgres
+        ```
+
 
 ## `poetry` configuration
 ```zsh
